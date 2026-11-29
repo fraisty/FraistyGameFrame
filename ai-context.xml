@@ -8943,7 +8943,7 @@ public static class HttpExample
 2. 将 [F2 Editor 检查脚本](../../../../Docs/FRFrameNetwork/Validation/F2HttpEditorChecks.cs) 临时复制到 `Assets/FRFrame/Core/Http/F2HttpEditorChecks.cs`。编译完成后打开 `Assets/FRFrame/Network/Unity/NetworkMultiplayerDemo.unity`，进入 Play Mode。选择 `FRFrame > Validation > Run F2 HTTP Checks`，每次 Play 运行一次。最后一组检查会关闭 FRFrame，停在 Play Mode 内查看结果。
 3. 在 Console 过滤 `[F2 HTTP]`，确认 `PASS all loopback checks`，包括 bytes 范围读取、部分响应与截断保护、完整文件下载和正常 Shutdown。进度回调抛错是有意触发的一次 Warning。
 4. 分别从新的 Play Mode 会话运行 `FRFrame > Validation > Run F2 HTTP Root Teardown Check` 与 `Run F2 HTTP Stop Play Check`。前者检查销毁根节点的同一帧已释放句柄并删除 `.part`，后者退出 Play Mode 并检查目标目录为空。核对 `PASS CR-F2-2` 日志。
-5. 回到 Edit Mode 后删除步骤 2 临时复制的脚本和它的 `.meta`，用 `Ctrl+C` 关闭 fixture。结果范围与证据见 [Master Task](../../../../Docs/FRFrameNetwork/Tasks/Network-POC-Master-Task.md#838-f2-审查修复交付2026-11-26)。
+5. 回到 Edit Mode 后删除步骤 2 临时复制的脚本和它的 `.meta`，用 `Ctrl+C` 关闭 fixture。结果范围与证据见 [F2 Phase Task](../../../../Docs/FRFrameNetwork/History/Tasks/Network-F2-Task.md#838-f2-审查修复交付2026-11-26)。
 </file>
 
 <file path="Core/Log/AsyncFileFRLogHandler.cs">
