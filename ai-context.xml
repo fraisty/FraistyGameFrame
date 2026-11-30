@@ -19602,13 +19602,10 @@ namespace FRFrame
             string tempPath = path + ".tmp";
             string backupPath = path + ".bak";
             File.WriteAllBytes(tempPath, bytes);
-            if (backup && File.Exists(path))
-                File.Copy(path, backupPath, true);
             if (File.Exists(path))
-                File.Delete(path);
-            File.Move(tempPath, path);
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
+                File.Replace(tempPath, path, backup ? backupPath : null);
+            else
+                File.Move(tempPath, path);
         }
 
         public async UniTask<(bool success, byte[] bytes, bool fromBackup, string error)> ReadAsync(SaveKey key, bool allowBackup)
@@ -19617,10 +19614,12 @@ namespace FRFrame
             string backupPath = path + ".bak";
             try
             {
-                if (!File.Exists(path))
-                    return (false, null, false, "File not found");
                 byte[] bytes = await UniTask.RunOnThreadPool(() => File.ReadAllBytes(path));
                 return (true, bytes, false, null);
+            }
+            catch (Exception e) when (e is FileNotFoundException || e is DirectoryNotFoundException)
+            {
+                return (false, null, false, File.Exists(backupPath) ? "Primary save missing; backup exists" : "File not found");
             }
             catch (Exception e)
             {
