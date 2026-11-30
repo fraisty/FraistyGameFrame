@@ -89,14 +89,16 @@ namespace FRFrame
                 byte[] bytes = await UniTask.RunOnThreadPool(() => File.ReadAllBytes(path));
                 return (true, bytes, false, null);
             }
-            catch (Exception e) when (e is FileNotFoundException || e is DirectoryNotFoundException)
-            {
-                return (false, null, false, File.Exists(backupPath) ? "Primary save missing; backup exists" : "File not found");
-            }
             catch (Exception e)
             {
-                if (!allowBackup || !File.Exists(backupPath))
-                    return (false, null, false, e.ToString());
+                bool hasBackup = File.Exists(backupPath);
+                if (!allowBackup || !hasBackup)
+                {
+                    string error = e is FileNotFoundException || e is DirectoryNotFoundException
+                        ? hasBackup ? "Primary save missing; backup exists" : "File not found"
+                        : e.ToString();
+                    return (false, null, false, error);
+                }
 
                 try
                 {
