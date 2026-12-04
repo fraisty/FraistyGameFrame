@@ -25,6 +25,12 @@ namespace FRFrame.Network.Replication
         /// </summary>
         public ClientLesRegistration(string definitionId, int version, Func<EntityTypesMap> types,
             LesPacketValidator baseline, LesPacketValidator diff, Action<ClientEntityManager, int>? step = null)
+            : this(definitionId, version, types, baseline, diff, step, fragmentedBaseline: false) { }
+
+        /// <summary>Opt in when the matching Host uses bounded reliable fragments for native baselines.</summary>
+        public ClientLesRegistration(string definitionId, int version, Func<EntityTypesMap> types,
+            LesPacketValidator baseline, LesPacketValidator diff, Action<ClientEntityManager, int>? step,
+            bool fragmentedBaseline)
         {
             if (!GameWire.IsDefinitionId(definitionId) || definitionId == SliceMessage.PlainRoom)
                 throw new ArgumentException("Invalid LES room definition.", nameof(definitionId));
@@ -36,6 +42,7 @@ namespace FRFrame.Network.Replication
             Baseline = baseline ?? throw new ArgumentNullException(nameof(baseline));
             Diff = diff ?? throw new ArgumentNullException(nameof(diff));
             Step = step;
+            FragmentedBaseline = fragmentedBaseline;
         }
 
         public string DefinitionId { get; }
@@ -44,6 +51,7 @@ namespace FRFrame.Network.Replication
         internal LesPacketValidator Baseline { get; }
         internal LesPacketValidator Diff { get; }
         internal Action<ClientEntityManager, int>? Step { get; }
+        internal bool FragmentedBaseline { get; }
     }
 
     public readonly struct PawnSample
@@ -80,6 +88,7 @@ namespace FRFrame.Network.Replication
         public ErrorCode Error { get; internal set; }
         public int Baselines { get; internal set; }
         internal byte[]? EarlyBaseline;
+        internal LesBaselineFragments BaselineFragments;
         public int Diffs { get; internal set; }
         public uint StreamId { get; internal set; }
         public uint Generation => Route?.Generation ?? 0;
@@ -389,7 +398,7 @@ namespace FRFrame.Network.Replication
                     if (current.EarlyBaseline is { } baseline)
                     {
                         current.EarlyBaseline = null;
-                        ReadBaseline(current, current.Manager!, baseline.AsSpan(LesStreamRoutes.WireOverhead));
+                        ReadBaseline(current, current.Manager!, baseline);
                     }
                 }
                 else
@@ -457,12 +466,19 @@ namespace FRFrame.Network.Replication
             var schema = room.Replication!;
             if (received.Delivery == PacketDelivery.ReliableOrdered)
             {
+                if (schema.FragmentedBaseline && packet[1] == LesBaselineFragments.Tag)
+                {
+                    var complete = room.BaselineFragments.Add(packet);
+                    if (complete == null) return;
+                    packet = complete;
+                }
+                else room.BaselineFragments = default;
                 if (!schema.Baseline(packet, 0))
                     return;
                 if (room.State == SliceStreamState.Pending)
                 {
                     // The reliable StreamReady response and the LES baseline use different channels.
-                    room.EarlyBaseline = received.Bytes;
+                    room.EarlyBaseline = packet.ToArray();
                     return;
                 }
                 ReadBaseline(room, room.Manager, packet);
@@ -505,6 +521,7 @@ namespace FRFrame.Network.Replication
             // Sending can synchronously disconnect and reenter cleanup. Revoke ownership first.
             room.Route = null;
             room.EarlyBaseline = null;
+            room.BaselineFragments = default;
             room.Manager = null;
             room.StreamId = room.OpenRequest = room.ReadyRequest = 0;
             room.Baselines = room.Diffs = 0;
