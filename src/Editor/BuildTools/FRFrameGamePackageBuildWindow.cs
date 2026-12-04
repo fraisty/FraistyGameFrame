@@ -238,7 +238,7 @@ namespace FRFrame.Editor
                         gameProfile.displayName = EditorGUILayout.TextField("显示名称", gameProfile.displayName);
                         gameProfile.packageName = EditorGUILayout.TextField("运行时包名", gameProfile.packageName);
                         gameProfile.packageVersion = DrawGameVersionFields("游戏版本", gameProfile.packageVersion);
-                        EditorGUILayout.HelpBox("版本格式为 大版本.整包版本.补丁版本。大版本只手动调整；构建当前游戏整包会自动递增整包版本；构建当前补丁包会自动递增补丁版本。", MessageType.Info);
+                        EditorGUILayout.HelpBox("版本格式为 大版本.整包版本.补丁版本。新建发布会升版；切平台或重试时构建当前发布。", MessageType.Info);
                         gameProfile.gameConfigAsset = (GamePackageConfig)EditorGUILayout.ObjectField("游戏运行时配置", gameProfile.gameConfigAsset, typeof(GamePackageConfig), false);
                         gameProfile.gameConfigLocation = DrawAssetLocationField("配置资源地址", gameProfile.gameConfigLocation, gameProfile.gameConfigAsset);
                         if (string.IsNullOrEmpty(gameProfile.gameConfigLocation))
@@ -249,7 +249,7 @@ namespace FRFrame.Editor
                         gameProfile.includeHotUpdateAssembly = EditorGUILayout.Toggle("包含游戏热更 DLL", gameProfile.includeHotUpdateAssembly);
                         gameProfile.hotUpdateAssemblyName = EditorGUILayout.TextField("游戏热更程序集", gameProfile.hotUpdateAssemblyName);
                         gameProfile.outputRoot = DrawFolderField("游戏输出目录", gameProfile.outputRoot);
-                        gameProfile.clearHistoryFullPackages = EditorGUILayout.Toggle("整包前清理历史整包", gameProfile.clearHistoryFullPackages);
+                        gameProfile.clearHistoryFullPackages = EditorGUILayout.Toggle("成功后清理同平台历史整包", gameProfile.clearHistoryFullPackages);
                         gameProfile.fullPackageNamePattern = EditorGUILayout.TextField("整包命名格式", gameProfile.fullPackageNamePattern);
                         gameProfile.patchPackageNamePattern = EditorGUILayout.TextField("补丁包命名格式", gameProfile.patchPackageNamePattern);
                         if (EditorGUI.EndChangeCheck())
@@ -337,45 +337,40 @@ namespace FRFrame.Editor
                     EditorGUILayout.LabelField("当前游戏", gameProfile == null || string.IsNullOrEmpty(gameProfile.gameId) ? "未选择" : gameProfile.gameId);
                     EditorGUILayout.LabelField("当前版本", gameProfile == null || string.IsNullOrEmpty(gameProfile.packageVersion) ? "未填写" : gameProfile.packageVersion);
                     EditorGUILayout.LabelField("YooAsset 包", gameProfile == null || string.IsNullOrEmpty(GetSelectedYooAssetPackageName()) ? "未填写" : GetSelectedYooAssetPackageName());
-                    EditorGUILayout.HelpBox("整包用于新增游戏或完整重装，会自动递增第二段版本号并重置补丁号；补丁包会优先使用手动选择的旧 file_manifest.json，未选择时自动关联当前游戏已构建的最新版本清单。", MessageType.Info);
+                    EditorGUILayout.HelpBox("旧清单留空时，自动使用该游戏在同平台早于目标版本的最新成功构建。首次使用此流程请先为每个平台构建整包。", MessageType.Info);
 
-                    if (GUILayout.Button("构建当前游戏整包", GUILayout.Height(30f)))
+                    bool hasVersion = GamePackageVersion.TryParse(gameProfile?.packageVersion, out GamePackageVersion current);
+                    using (new EditorGUI.DisabledScope(gameProfile == null || _buildProfile == null))
                     {
-                        ScheduleBuildAction(() => RunStep(new GameFullPackageBuildStep()));
-                    }
+                        if (GUILayout.Button("新建游戏整包发布并构建", GUILayout.Height(30f)))
+                            ScheduleBuildAction(() => RunStep(new GameFullPackageBuildStep()));
 
-                    EditorGUILayout.Space(6f);
-                    string autoManifestPath = GetLatestBuiltFileManifestPath(gameProfile);
-                    if (ShouldUseAutoManifestPath(autoManifestPath))
-                    {
-                        _oldFileManifestPath = autoManifestPath;
-                    }
-
-                    using (new EditorGUILayout.HorizontalScope())
-                    {
-                        _oldFileManifestPath = EditorGUILayout.TextField("旧文件清单", _oldFileManifestPath, GUILayout.MaxWidth(GetSafeContentWidth() - 90f));
-                        if (GUILayout.Button("选择", GUILayout.Width(80f)))
+                        if (_buildProfile != null && hasVersion && current.patch == 0)
                         {
-                            string selected = EditorUtility.OpenFilePanel("选择旧 file_manifest.json", string.Empty, "json");
-                            if (!string.IsNullOrEmpty(selected))
+                            if (GUILayout.Button($"构建当前游戏整包 · {_buildProfile.buildTarget} · {current}", GUILayout.Height(30f)))
+                                ScheduleBuildAction(() => RunStep(new GameFullPackageBuildStep(startNewRelease: false)));
+                        }
+
+                        EditorGUILayout.Space(6f);
+                        using (new EditorGUILayout.HorizontalScope())
+                        {
+                            _oldFileManifestPath = EditorGUILayout.TextField("旧文件清单（可选）", _oldFileManifestPath, GUILayout.MaxWidth(GetSafeContentWidth() - 90f));
+                            if (GUILayout.Button("选择", GUILayout.Width(80f)))
                             {
-                                _oldFileManifestPath = selected;
+                                string selected = EditorUtility.OpenFilePanel("选择旧 file_manifest.json", string.Empty, "json");
+                                if (!string.IsNullOrEmpty(selected))
+                                    _oldFileManifestPath = selected;
                             }
                         }
-                    }
 
-                    using (new EditorGUILayout.HorizontalScope())
-                    {
-                        EditorGUILayout.LabelField(string.IsNullOrEmpty(autoManifestPath) ? "自动清单：未找到已构建版本" : $"自动清单：{ToProjectRelativePath(autoManifestPath)}", EditorStyles.miniLabel, GUILayout.MaxWidth(GetSafeContentWidth() - 90f));
-                        if (GUILayout.Button("使用最新", GUILayout.Width(80f)))
+                        if (GUILayout.Button("新建游戏补丁发布并构建", GUILayout.Height(30f)))
+                            ScheduleBuildAction(() => RunStep(new GamePatchPackageBuildStep(_oldFileManifestPath)));
+
+                        if (_buildProfile != null && hasVersion && current.patch != 0)
                         {
-                            _oldFileManifestPath = autoManifestPath;
+                            if (GUILayout.Button($"构建当前游戏补丁 · {_buildProfile.buildTarget} · {current}", GUILayout.Height(30f)))
+                                ScheduleBuildAction(() => RunStep(new GamePatchPackageBuildStep(_oldFileManifestPath, startNewRelease: false)));
                         }
-                    }
-
-                    if (GUILayout.Button("构建当前游戏补丁包", GUILayout.Height(30f)))
-                    {
-                        ScheduleBuildAction(() => RunStep(new GamePatchPackageBuildStep(ResolveOldFileManifestPath())));
                     }
                 }
             }
@@ -500,7 +495,6 @@ namespace FRFrame.Editor
         {
             FRFrameBuildContext context = CreateContext();
             FRFrameBuildPipeline pipeline = new FRFrameBuildPipeline()
-                .Add(new FRFramePrepareBuildSettingsStep())
                 .Add(step);
             FRFrameBuildStepResult result = pipeline.Execute(context);
             if (result.Success)
@@ -572,98 +566,11 @@ namespace FRFrame.Editor
             return version.ToString();
         }
 
-        private string GetRecordsRoot()
-        {
-            return Path.GetFullPath(GetOutputRoot());
-        }
-
         private string GetGameOutputDirectory(GameBuildProfile gameProfile)
         {
-            string outputRoot = gameProfile == null || string.IsNullOrEmpty(gameProfile.outputRoot) ? GetOutputRoot() : gameProfile.outputRoot;
-            string gameDirectoryName = gameProfile == null || string.IsNullOrEmpty(gameProfile.gameId) ? GetSelectedYooAssetPackageName() : gameProfile.gameId;
-            return Path.GetFullPath(Path.Combine(outputRoot, gameDirectoryName));
-        }
-
-        private string ResolveOldFileManifestPath()
-        {
-            if (!string.IsNullOrEmpty(_oldFileManifestPath) && File.Exists(_oldFileManifestPath))
-            {
-                return _oldFileManifestPath;
-            }
-
-            string latestManifestPath = GetLatestBuiltFileManifestPath(ActiveGameProfile);
-            if (!string.IsNullOrEmpty(latestManifestPath))
-            {
-                _oldFileManifestPath = latestManifestPath;
-            }
-
-            return _oldFileManifestPath;
-        }
-
-        private string GetLatestBuiltFileManifestPath(GameBuildProfile gameProfile)
-        {
-            if (gameProfile == null)
-            {
-                return string.Empty;
-            }
-
-            string stageRoot = Path.Combine(GetGameOutputDirectory(gameProfile), "Stage");
-            if (!Directory.Exists(stageRoot))
-            {
-                return string.Empty;
-            }
-
-            if (!GamePackageVersion.TryParse(gameProfile.packageVersion, out GamePackageVersion currentVersion))
-            {
-                return string.Empty;
-            }
-
-            string currentManifestPath = Path.Combine(stageRoot, currentVersion.ToString(), GamePackageBuildUtility.FileManifestFileName);
-            if (File.Exists(currentManifestPath))
-            {
-                return currentManifestPath;
-            }
-
-            return Directory.GetFiles(stageRoot, GamePackageBuildUtility.FileManifestFileName, SearchOption.AllDirectories)
-                .Where(path => IsValidOldManifest(path, currentVersion))
-                .OrderByDescending(path => GetManifestVersion(path).full)
-                .ThenByDescending(path => GetManifestVersion(path).patch)
-                .ThenByDescending(File.GetLastWriteTime)
-                .FirstOrDefault() ?? string.Empty;
-        }
-
-        private static bool IsValidOldManifest(string path, GamePackageVersion currentVersion)
-        {
-            if (string.IsNullOrEmpty(path))
-            {
-                return false;
-            }
-
-            GamePackageVersion manifestVersion = GetManifestVersion(path);
-            return manifestVersion.IsSameMajor(currentVersion);
-        }
-
-        private bool ShouldUseAutoManifestPath(string autoManifestPath)
-        {
-            if (string.IsNullOrEmpty(autoManifestPath))
-            {
-                return false;
-            }
-
-            if (string.IsNullOrEmpty(_oldFileManifestPath) || !File.Exists(_oldFileManifestPath))
-            {
-                return true;
-            }
-
-            string stageRoot = Path.GetFullPath(Path.Combine(GetGameOutputDirectory(ActiveGameProfile), "Stage"));
-            string oldManifestPath = Path.GetFullPath(_oldFileManifestPath);
-            return oldManifestPath.StartsWith(stageRoot, System.StringComparison.OrdinalIgnoreCase) && GetManifestVersion(oldManifestPath).ToString() != ActiveGameProfile.packageVersion;
-        }
-
-        private static GamePackageVersion GetManifestVersion(string path)
-        {
-            string versionDirectory = new DirectoryInfo(Path.GetDirectoryName(path)).Name;
-            return GamePackageVersion.TryParse(versionDirectory, out GamePackageVersion version) ? version : GamePackageVersion.Default;
+            return _buildProfile == null || gameProfile == null
+                ? Path.GetFullPath(GetOutputRoot())
+                : Path.GetFullPath(GamePackageBuildUtility.GetGameOutputDirectory(CreateContext(), gameProfile));
         }
 
         private float GetSafeContentWidth()

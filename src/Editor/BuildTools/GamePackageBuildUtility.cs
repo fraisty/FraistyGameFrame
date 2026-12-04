@@ -7,7 +7,6 @@ using System.Security.Cryptography;
 using HybridCLR;
 using UnityEditor;
 using UnityEngine;
-using Unity.SharpZipLib.Utils;
 
 namespace FRFrame.Editor
 {
@@ -18,153 +17,137 @@ namespace FRFrame.Editor
         public const string PatchManifestFileName = "patch_manifest.json";
         private const string YooAssetPipelineOutputDirectoryName = "OutputCache";
 
-        public static string BuildFullPackage(FRFrameBuildContext context)
+        public static string BuildFullPackage(FRFrameBuildContext context, bool startNewRelease = true)
+        {
+            return BuildFullPackage(context, startNewRelease, preparePlatform: false);
+        }
+
+        internal static string BuildFullPackage(FRFrameBuildContext context, bool startNewRelease, bool preparePlatform)
         {
             GameBuildProfile profile = RequireGameProfile(context);
-            GenerateHybridCLRIfNeeded(context, profile);
-            string profileAssetPath = AssetDatabase.GetAssetPath(profile);
-            string previousVersion = profile.packageVersion;
-            profile.packageVersion = GamePackageVersion.Parse(profile.packageVersion).NextFull().ToString();
-
-            return ExecuteWithVersionRollback(profile, previousVersion, context.Logger, () =>
+            string version = FRFramePackageRelease.FullVersion(profile.packageVersion, startNewRelease).ToString();
+            string outputDirectory = GetGameOutputDirectory(context, profile);
+            FRFramePackageRelease.RequireUnbuilt(outputDirectory, version, false);
+            if (startNewRelease)
             {
-                string stageRoot = GetStageRoot(context, profile, profile.packageVersion);
-                RecreateDirectory(stageRoot);
-
-                string yooAssetSource = BuildAndGetYooAssetPackageDirectory(context, profile);
-                CopyYooAssetPackage(yooAssetSource, Path.Combine(stageRoot, "YooAsset"), context.Logger);
-                CopyRuntimeFiles(profile, Path.Combine(stageRoot, "RuntimeFiles"), context.Logger);
-                CopyGameHotUpdateAssembly(context, profile, Path.Combine(stageRoot, "HotDll"));
-
-                GamePackageBuildManifest manifest = CreateGameManifest(profile);
-                manifest.files = CreateFileManifest(stageRoot);
-                WriteJson(Path.Combine(stageRoot, GameManifestFileName), manifest);
-                WriteJson(Path.Combine(stageRoot, FileManifestFileName), new GamePackageFileManifest { files = manifest.files });
-
-                string outputDirectory = GetGameOutputDirectory(context, profile);
-                Directory.CreateDirectory(outputDirectory);
-                if (profile.clearHistoryFullPackages)
-                {
-                    DeleteHistoryFullPackageFiles(outputDirectory, profile, context.Logger);
-                }
-
-                string zipPath = Path.Combine(outputDirectory, ResolveFullPackageName(profile));
-                DeleteFileIfExists(zipPath);
-                ZipUtility.CompressFolderToZip(zipPath, string.Empty, stageRoot);
-                WriteFullPackageRecord(context, profile, stageRoot, zipPath, manifest.files.Count);
-                CleanupGeneratedYooAssetOutput(profile, yooAssetSource, context.Logger);
-                context.Logger.Info($"[GameFullPackage] Output: {zipPath}");
-                PersistPackageVersion(profileAssetPath, profile.packageVersion);
-                AssetDatabase.Refresh();
-                return zipPath;
-            });
-        }
-
-        public static string BuildPatchPackage(FRFrameBuildContext context, string oldFileManifestPath)
-        {
-            if (string.IsNullOrEmpty(oldFileManifestPath) || !File.Exists(oldFileManifestPath))
-            {
-                throw new FileNotFoundException("Old file_manifest.json not found.", oldFileManifestPath);
+                profile.packageVersion = version;
+                FRFramePackageRelease.SaveVersion(profile, version, context.BuildTarget, context.Logger);
             }
 
+            string stageRoot = GetStageRoot(context, profile, version);
+            string yooAssetSource = BuildStage(context, profile, stageRoot, !startNewRelease, preparePlatform, out int fileCount);
+            string zipPath = FRFramePackageRelease.ArchivePath(FRFramePackageRelease.ArchiveDirectory(outputDirectory, version, false), ResolveFullPackageName(profile));
+            FRFramePackageRelease.WriteArchive(zipPath, stageRoot);
+            WriteFullPackageRecord(context, profile, stageRoot, zipPath, fileCount);
+            if (profile.clearHistoryFullPackages)
+                FRFramePackageRelease.DeleteOlderFullArchives(outputDirectory, version, context.Logger);
+
+            CleanupGeneratedYooAssetOutput(profile, yooAssetSource, context.Logger);
+            context.Logger.Info($"[GameFullPackage] Output: {zipPath}");
+            AssetDatabase.Refresh();
+            return zipPath;
+        }
+
+        public static string BuildPatchPackage(FRFrameBuildContext context, string oldFileManifestPath, bool startNewRelease = true)
+        {
+            return BuildPatchPackage(context, oldFileManifestPath, startNewRelease, preparePlatform: false);
+        }
+
+        internal static string BuildPatchPackage(FRFrameBuildContext context, string oldFileManifestPath, bool startNewRelease, bool preparePlatform)
+        {
             GameBuildProfile profile = RequireGameProfile(context);
+            GamePackageVersion targetVersion = FRFramePackageRelease.PatchVersion(profile.packageVersion, startNewRelease);
+            string outputDirectory = GetGameOutputDirectory(context, profile);
+            FRFramePackageRelease.RequireUnbuilt(outputDirectory, targetVersion.ToString(), true);
+            if (string.IsNullOrEmpty(oldFileManifestPath))
+                oldFileManifestPath = FRFramePackageRelease.FindPatchBaseline(outputDirectory, targetVersion, FileManifestFileName);
+            if (!File.Exists(oldFileManifestPath))
+                throw new FileNotFoundException($"未找到 {context.BuildTarget} 的旧游戏包清单。请先构建该平台整包，或选择同平台的旧清单。", oldFileManifestPath);
+
+            string summaryPath = Path.Combine(Path.GetDirectoryName(oldFileManifestPath), GameManifestFileName);
+            var baseline = JsonUtility.FromJson<GamePackageBuildManifest>(File.ReadAllText(summaryPath));
+            FRFramePackageRelease.RequireTarget(baseline?.buildTarget, context.BuildTarget, summaryPath);
+            if (baseline.gameId != profile.gameId || baseline.yooAssetPackageName != GetYooAssetPackageName(profile))
+                throw new InvalidOperationException($"旧清单不属于当前游戏 {profile.gameId}：{summaryPath}");
+
+            string fromVersion = baseline.version;
+            if (!FRFramePackageRelease.CanPatchFrom(GamePackageVersion.Parse(fromVersion), targetVersion))
+                throw new InvalidOperationException($"游戏补丁要求同一大版本且来源早于目标：{fromVersion} → {targetVersion}。");
+
+            var oldManifest = JsonUtility.FromJson<GamePackageFileManifest>(File.ReadAllText(oldFileManifestPath));
+            if (oldManifest?.files == null)
+                throw new InvalidDataException($"游戏旧文件清单无效：{oldFileManifestPath}");
+
+            if (startNewRelease)
+            {
+                profile.packageVersion = targetVersion.ToString();
+                FRFramePackageRelease.SaveVersion(profile, profile.packageVersion, context.BuildTarget, context.Logger);
+            }
+
+            string fullStageRoot = GetStageRoot(context, profile, profile.packageVersion);
+            string yooAssetSource = BuildStage(context, profile, fullStageRoot, !startNewRelease, preparePlatform, out _);
+            List<GamePackageFileRecord> newFiles = CreateFileManifest(fullStageRoot);
+            Dictionary<string, GamePackageFileRecord> oldFiles = oldManifest.files.ToDictionary(file => file.path);
+            Dictionary<string, GamePackageFileRecord> newFileMap = newFiles.ToDictionary(file => file.path);
+
+            List<GamePackageFileRecord> changedFiles = newFiles
+                .Where(file => !oldFiles.TryGetValue(file.path, out GamePackageFileRecord oldFile) || oldFile.hash != file.hash || oldFile.size != file.size)
+                .ToList();
+            List<string> deletedFiles = oldFiles.Keys.Where(path => !newFileMap.ContainsKey(path)).OrderBy(path => path).ToList();
+
+            string patchRoot = GetPatchStageRoot(context, profile);
+            RecreateDirectory(patchRoot);
+            foreach (GamePackageFileRecord file in changedFiles)
+            {
+                string source = Path.Combine(fullStageRoot, file.path);
+                string destination = Path.Combine(patchRoot, file.path);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                File.Copy(source, destination, true);
+            }
+
+            GamePatchBuildManifest patchManifest = new GamePatchBuildManifest
+            {
+                buildTarget = context.BuildTarget.ToString(),
+                gameId = profile.gameId,
+                fromVersion = fromVersion,
+                toVersion = profile.packageVersion,
+                buildTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                changedFiles = changedFiles,
+                deletedFiles = deletedFiles
+            };
+            WriteJson(Path.Combine(patchRoot, PatchManifestFileName), patchManifest);
+
+            string zipPath = FRFramePackageRelease.ArchivePath(FRFramePackageRelease.ArchiveDirectory(outputDirectory, profile.packageVersion, true), ResolvePatchPackageName(profile, fromVersion));
+            FRFramePackageRelease.WriteArchive(zipPath, patchRoot);
+            WritePatchPackageRecord(context, profile, patchRoot, zipPath, oldFileManifestPath, patchManifest, newFiles.Count);
+            CleanupGeneratedYooAssetOutput(profile, yooAssetSource, context.Logger);
+            context.Logger.Info($"[GamePatchPackage] Output: {zipPath}");
+            AssetDatabase.Refresh();
+            return zipPath;
+        }
+
+        private static string BuildStage(FRFrameBuildContext context, GameBuildProfile profile, string stageRoot, bool retryRelease, bool preparePlatform, out int fileCount)
+        {
+            if (preparePlatform)
+            {
+                FRFrameBuildStepResult result = new FRFramePrepareBuildSettingsStep().Execute(context);
+                if (!result.Success)
+                    throw new InvalidOperationException(result.Error);
+            }
+
             GenerateHybridCLRIfNeeded(context, profile);
-            string profileAssetPath = AssetDatabase.GetAssetPath(profile);
-            string fromVersion = GetVersionFromManifestPath(oldFileManifestPath);
-            GamePackageVersion oldVersion = GamePackageVersion.Parse(fromVersion);
-            GamePackageVersion nextVersion = GamePackageVersion.Parse(profile.packageVersion).NextPatch();
-            if (!oldVersion.IsSameMajor(nextVersion))
-            {
-                throw new InvalidOperationException($"游戏大版本已变化，不能构建补丁包：旧版本 {fromVersion}，当前版本 {nextVersion}。请构建当前游戏整包。");
-            }
+            RecreateDirectory(stageRoot);
+            string yooAssetSource = BuildAndGetYooAssetPackageDirectory(context, profile, retryRelease);
+            CopyYooAssetPackage(yooAssetSource, Path.Combine(stageRoot, "YooAsset"), context.Logger);
+            CopyRuntimeFiles(profile, Path.Combine(stageRoot, "RuntimeFiles"), context.Logger);
+            CopyGameHotUpdateAssembly(context, profile, Path.Combine(stageRoot, "HotDll"));
 
-            string previousVersion = profile.packageVersion;
-            profile.packageVersion = nextVersion.ToString();
-
-            return ExecuteWithVersionRollback(profile, previousVersion, context.Logger, () =>
-            {
-                string fullStageRoot = GetStageRoot(context, profile, profile.packageVersion);
-                RecreateDirectory(fullStageRoot);
-                string yooAssetSource = BuildAndGetYooAssetPackageDirectory(context, profile);
-                CopyYooAssetPackage(yooAssetSource, Path.Combine(fullStageRoot, "YooAsset"), context.Logger);
-                CopyRuntimeFiles(profile, Path.Combine(fullStageRoot, "RuntimeFiles"), context.Logger);
-                CopyGameHotUpdateAssembly(context, profile, Path.Combine(fullStageRoot, "HotDll"));
-
-                GamePackageBuildManifest manifest = CreateGameManifest(profile);
-                manifest.files = CreateFileManifest(fullStageRoot);
-                WriteJson(Path.Combine(fullStageRoot, GameManifestFileName), manifest);
-                WriteJson(Path.Combine(fullStageRoot, FileManifestFileName), new GamePackageFileManifest { files = manifest.files });
-
-                GamePackageFileManifest oldManifest = JsonUtility.FromJson<GamePackageFileManifest>(File.ReadAllText(oldFileManifestPath));
-                List<GamePackageFileRecord> newFiles = CreateFileManifest(fullStageRoot);
-                Dictionary<string, GamePackageFileRecord> oldFiles = oldManifest.files.ToDictionary(file => file.path);
-                Dictionary<string, GamePackageFileRecord> newFileMap = newFiles.ToDictionary(file => file.path);
-
-                List<GamePackageFileRecord> changedFiles = newFiles
-                    .Where(file => !oldFiles.TryGetValue(file.path, out GamePackageFileRecord oldFile) || oldFile.hash != file.hash || oldFile.size != file.size)
-                    .ToList();
-                List<string> deletedFiles = oldFiles.Keys.Where(path => !newFileMap.ContainsKey(path)).OrderBy(path => path).ToList();
-
-                string patchRoot = GetPatchStageRoot(context, profile);
-                RecreateDirectory(patchRoot);
-                foreach (GamePackageFileRecord file in changedFiles)
-                {
-                    string source = Path.Combine(fullStageRoot, file.path);
-                    string destination = Path.Combine(patchRoot, file.path);
-                    Directory.CreateDirectory(Path.GetDirectoryName(destination));
-                    File.Copy(source, destination, true);
-                }
-
-                GamePatchBuildManifest patchManifest = new GamePatchBuildManifest
-                {
-                    gameId = profile.gameId,
-                    fromVersion = fromVersion,
-                    toVersion = profile.packageVersion,
-                    buildTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
-                    changedFiles = changedFiles,
-                    deletedFiles = deletedFiles
-                };
-                WriteJson(Path.Combine(patchRoot, PatchManifestFileName), patchManifest);
-
-                string outputDirectory = GetGameOutputDirectory(context, profile);
-                Directory.CreateDirectory(outputDirectory);
-                string zipPath = Path.Combine(outputDirectory, ResolvePatchPackageName(profile, patchManifest.fromVersion));
-                DeleteFileIfExists(zipPath);
-                ZipUtility.CompressFolderToZip(zipPath, string.Empty, patchRoot);
-                WritePatchPackageRecord(context, profile, patchRoot, zipPath, oldFileManifestPath, patchManifest, newFiles.Count);
-                CleanupGeneratedYooAssetOutput(profile, yooAssetSource, context.Logger);
-                context.Logger.Info($"[GamePatchPackage] Output: {zipPath}");
-                PersistPackageVersion(profileAssetPath, profile.packageVersion);
-                AssetDatabase.Refresh();
-                return zipPath;
-            });
-        }
-
-        private static T ExecuteWithVersionRollback<T>(GameBuildProfile profile, string previousVersion, FRFrameBuildLogger logger, Func<T> buildAction)
-        {
-            try
-            {
-                return buildAction();
-            }
-            catch
-            {
-                profile.packageVersion = previousVersion;
-                logger.Warning($"[GamePackage] Build failed; restored package version to {previousVersion}.");
-                throw;
-            }
-        }
-
-        private static void PersistPackageVersion(string profileAssetPath, string packageVersion)
-        {
-            GameBuildProfile persistedProfile = AssetDatabase.LoadAssetAtPath<GameBuildProfile>(profileAssetPath);
-            if (persistedProfile == null)
-            {
-                throw new InvalidOperationException($"Failed to reload game build profile for version persistence: {profileAssetPath}");
-            }
-
-            persistedProfile.packageVersion = packageVersion;
-            EditorUtility.SetDirty(persistedProfile);
-            AssetDatabase.SaveAssets();
+            GamePackageBuildManifest manifest = CreateGameManifest(context, profile);
+            manifest.files = CreateFileManifest(stageRoot);
+            fileCount = manifest.files.Count;
+            WriteJson(Path.Combine(stageRoot, GameManifestFileName), manifest);
+            WriteJson(Path.Combine(stageRoot, FileManifestFileName), new GamePackageFileManifest { files = manifest.files });
+            return yooAssetSource;
         }
 
         public static string GetStageRoot(FRFrameBuildContext context, GameBuildProfile profile, string version)
@@ -172,10 +155,11 @@ namespace FRFrame.Editor
             return Path.Combine(GetGameOutputDirectory(context, profile), "Stage", version);
         }
 
-        private static GamePackageBuildManifest CreateGameManifest(GameBuildProfile profile)
+        private static GamePackageBuildManifest CreateGameManifest(FRFrameBuildContext context, GameBuildProfile profile)
         {
             return new GamePackageBuildManifest
             {
+                buildTarget = context.BuildTarget.ToString(),
                 gameId = profile.gameId,
                 displayName = profile.displayName,
                 packageName = profile.packageName,
@@ -260,7 +244,7 @@ namespace FRFrame.Editor
                 && assetPath.StartsWith($"Assets/GameRes/{packageName}/", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static string BuildAndGetYooAssetPackageDirectory(FRFrameBuildContext context, GameBuildProfile profile)
+        private static string BuildAndGetYooAssetPackageDirectory(FRFrameBuildContext context, GameBuildProfile profile, bool retryRelease)
         {
             string packageName = GetYooAssetPackageName(profile);
             string packageDirectory;
@@ -271,7 +255,7 @@ namespace FRFrame.Editor
             }
             else
             {
-                packageDirectory = YooAssetPackageHelper.ExecuteBuildYooAssetPackage(context, profile);
+                packageDirectory = YooAssetPackageHelper.ExecuteBuildYooAssetPackage(context, profile, retryRelease);
             }
 
             if (string.IsNullOrEmpty(packageDirectory) || !Directory.Exists(packageDirectory))
@@ -462,33 +446,6 @@ namespace FRFrame.Editor
             Directory.CreateDirectory(path);
         }
 
-        private static void DeleteFileIfExists(string path)
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-
-        private static void DeleteHistoryFullPackageFiles(string outputDirectory, GameBuildProfile profile, FRFrameBuildLogger logger)
-        {
-            if (!Directory.Exists(outputDirectory))
-            {
-                return;
-            }
-
-            string prefix = ResolveFullPackageName(profile).Split(new[] { profile.packageVersion }, StringSplitOptions.None)[0];
-            foreach (string file in Directory.GetFiles(outputDirectory, "*.zip", SearchOption.TopDirectoryOnly))
-            {
-                string fileName = Path.GetFileName(file);
-                if (fileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    File.Delete(file);
-                    logger.Info($"[GameFullPackage] History full package deleted: {file}");
-                }
-            }
-        }
-
         private static void WriteJson(string path, object value)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -543,7 +500,7 @@ namespace FRFrame.Editor
 
         private static void WriteBuildRecord(FRFrameBuildContext context, GameBuildProfile profile, GamePackageBuildRecord record)
         {
-            string historyPath = Path.Combine(context.OutputRoot, "BuildRecords", "Games", string.IsNullOrEmpty(profile.gameId) ? GetYooAssetPackageName(profile) : profile.gameId, "build_history.json");
+            string historyPath = Path.Combine(GetGameOutputDirectory(context, profile), "build_history.json");
             GamePackageBuildHistory history = File.Exists(historyPath)
                 ? JsonUtility.FromJson<GamePackageBuildHistory>(File.ReadAllText(historyPath))
                 : new GamePackageBuildHistory();
@@ -553,10 +510,10 @@ namespace FRFrame.Editor
             WriteJson(historyPath, history);
         }
 
-        private static string GetGameOutputDirectory(FRFrameBuildContext context, GameBuildProfile profile)
+        internal static string GetGameOutputDirectory(FRFrameBuildContext context, GameBuildProfile profile)
         {
             string outputRoot = string.IsNullOrEmpty(profile.outputRoot) ? context.OutputRoot : profile.outputRoot;
-            return Path.Combine(outputRoot, string.IsNullOrEmpty(profile.gameId) ? GetYooAssetPackageName(profile) : profile.gameId);
+            return Path.Combine(FRFramePackageRelease.TargetDirectory(outputRoot, context.BuildTarget), string.IsNullOrEmpty(profile.gameId) ? GetYooAssetPackageName(profile) : profile.gameId);
         }
 
         private static string GetPatchStageRoot(FRFrameBuildContext context, GameBuildProfile profile)
@@ -587,23 +544,6 @@ namespace FRFrame.Editor
             }
 
             return profile.packageName;
-        }
-
-        private static string GetVersionFromManifestPath(string manifestPath)
-        {
-            string directoryPath = Path.GetDirectoryName(manifestPath);
-            string gameManifestPath = Path.Combine(directoryPath, GameManifestFileName);
-            if (File.Exists(gameManifestPath))
-            {
-                GamePackageBuildManifest manifest = JsonUtility.FromJson<GamePackageBuildManifest>(File.ReadAllText(gameManifestPath));
-                if (manifest != null && GamePackageVersion.TryParse(manifest.version, out _))
-                {
-                    return manifest.version;
-                }
-            }
-
-            DirectoryInfo directory = new DirectoryInfo(directoryPath);
-            return directory.Name;
         }
 
         private static GameBuildProfile RequireGameProfile(FRFrameBuildContext context)

@@ -10,12 +10,15 @@ namespace FRFrame.Editor
 {
     public sealed class FRFramePlayerBuildStep : IFRFrameBuildStep
     {
+        private readonly bool _versionedRelease;
+
         public string Name => "Build Player";
         public bool Enabled { get; }
 
-        public FRFramePlayerBuildStep(bool enabled = true)
+        public FRFramePlayerBuildStep(bool enabled = true, bool versionedRelease = false)
         {
             Enabled = enabled;
+            _versionedRelease = versionedRelease;
         }
 
         public FRFrameBuildStepResult Execute(FRFrameBuildContext context)
@@ -37,7 +40,7 @@ namespace FRFrame.Editor
                 scenes = scenes,
                 locationPathName = locationPathName,
                 target = context.BuildTarget,
-                targetGroup = context.BuildProfile.buildTargetGroup,
+                targetGroup = BuildPipeline.GetBuildTargetGroup(context.BuildTarget),
                 options = GetBuildOptions(context.BuildProfile)
             };
 
@@ -68,7 +71,7 @@ namespace FRFrame.Editor
             return BuildOptions.None;
         }
 
-        private static string GetPlayerOutputPath(FRFrameBuildContext context)
+        private string GetPlayerOutputPath(FRFrameBuildContext context)
         {
             string productName = string.IsNullOrEmpty(context.BuildProfile.playerOutputName) ? PlayerSettings.productName : context.BuildProfile.playerOutputName;
             if (string.IsNullOrEmpty(productName))
@@ -77,6 +80,9 @@ namespace FRFrame.Editor
             }
 
             string directory = Path.Combine(context.OutputRoot, "Player", context.BuildTarget.ToString());
+            if (_versionedRelease)
+                directory = Path.Combine(directory, context.BuildProfile.packageVersion);
+
             switch (context.BuildTarget)
             {
                 case BuildTarget.Android:

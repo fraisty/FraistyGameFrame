@@ -10,12 +10,15 @@ namespace FRFrame.Editor
 {
     public sealed class DefaultYooAssetPackageBuildStep : IFRFrameBuildStep
     {
+        private readonly bool _retryRelease;
+
         public string Name => "Build Default YooAsset Package";
         public bool Enabled { get; }
 
-        public DefaultYooAssetPackageBuildStep(bool enabled = true)
+        public DefaultYooAssetPackageBuildStep(bool enabled = true, bool retryRelease = false)
         {
             Enabled = enabled;
+            _retryRelease = retryRelease;
         }
 
         public FRFrameBuildStepResult Execute(FRFrameBuildContext context)
@@ -39,7 +42,7 @@ namespace FRFrame.Editor
             string versionOutputPath = Path.Combine(outputRoot, YooAssetConfigs.GetPlatformName(), profile.defaultYooAssetPackageName, packageVersion);
             if (Directory.Exists(versionOutputPath))
             {
-                if (!profile.defaultYooAssetOverwriteOutput)
+                if (!profile.defaultYooAssetOverwriteOutput && !_retryRelease)
                 {
                     return FRFrameBuildStepResult.Failed($"YooAsset package output already exists: {versionOutputPath}");
                 }

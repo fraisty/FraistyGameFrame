@@ -186,7 +186,7 @@ namespace FRFrame.Editor
                         _buildProfile.buildTargetGroup = (BuildTargetGroup)EditorGUILayout.EnumPopup("目标平台组", _buildProfile.buildTargetGroup);
                         _buildProfile.outputRoot = DrawFolderField("主包输出目录", _buildProfile.outputRoot);
                         _buildProfile.packageVersion = DrawMainVersionFields("主包版本", _buildProfile.packageVersion);
-                        EditorGUILayout.HelpBox("版本格式为 大版本.整包版本.补丁版本。大版本只手动调整；构建主包整包会自动递增整包版本并重置补丁号；构建主包补丁包会自动递增补丁版本。", MessageType.Info);
+                        EditorGUILayout.HelpBox("版本格式为 大版本.整包版本.补丁版本。新建发布会升版；切平台或重试时构建当前发布。", MessageType.Info);
                         _buildProfile.buildMode = (FRFrameBuildMode)EditorGUILayout.EnumPopup("构建模式", _buildProfile.buildMode);
                         EditorGUILayout.HelpBox($"Player 构建选项：{GetBuildModeLabel(_buildProfile.buildMode)}。建议保持跟随 Unity Build Settings，避免窗口构建和手动 Build 的 Development Build 开关不一致。", MessageType.Info);
                         _buildProfile.scriptingDefineSymbols = EditorGUILayout.TextField("脚本宏定义", _buildProfile.scriptingDefineSymbols);
@@ -201,7 +201,6 @@ namespace FRFrame.Editor
                         _buildProfile.enableHybridCLR = EditorGUILayout.Toggle("启用 HybridCLR", _buildProfile.enableHybridCLR);
                         _buildProfile.buildHotUpdateDll = EditorGUILayout.Toggle("生成热更 DLL", _buildProfile.buildHotUpdateDll);
                         _buildProfile.buildDefaultYooAsset = EditorGUILayout.Toggle("Player 前构建 DefaultPackage", _buildProfile.buildDefaultYooAsset);
-                        _buildProfile.exportBootstrap = EditorGUILayout.Toggle("导出启动配置", _buildProfile.exportBootstrap);
                         _buildProfile.buildPlayer = EditorGUILayout.Toggle("完整流水线构建 Player", _buildProfile.buildPlayer);
                         if (EditorGUI.EndChangeCheck())
                         {
@@ -341,9 +340,9 @@ namespace FRFrame.Editor
                     }
                     else
                     {
-                        EditorGUILayout.HelpBox("主包整包 zip 会随主包完整流水线生成并递增 Y；这里保留整包输出命名、历史清理和补丁包构建。补丁包只替换变更文件并删除废弃文件。", MessageType.Info);
+                        EditorGUILayout.HelpBox("旧清单留空时，自动使用同平台早于目标版本的最新成功构建。首次使用此流程请先为每个平台构建整包。", MessageType.Info);
                         EditorGUI.BeginChangeCheck();
-                        _buildProfile.clearHistoryMainFullPackages = EditorGUILayout.Toggle("整包前清理历史整包", _buildProfile.clearHistoryMainFullPackages);
+                        _buildProfile.clearHistoryMainFullPackages = EditorGUILayout.Toggle("成功后清理同平台历史整包", _buildProfile.clearHistoryMainFullPackages);
                         _buildProfile.mainFullPackageNamePattern = EditorGUILayout.TextField("整包命名", _buildProfile.mainFullPackageNamePattern);
                         _buildProfile.mainPatchPackageNamePattern = EditorGUILayout.TextField("补丁包命名", _buildProfile.mainPatchPackageNamePattern);
                         _buildProfile.mainOldFileManifestPath = DrawFileField("旧文件清单", _buildProfile.mainOldFileManifestPath, "json");
@@ -352,22 +351,13 @@ namespace FRFrame.Editor
                             EditorUtility.SetDirty(_buildProfile);
                         }
 
-                        using (new EditorGUILayout.HorizontalScope())
-                        {
-                            if (GUILayout.Button("自动关联旧清单"))
-                            {
-                                ScheduleBuildAction(() =>
-                                {
-                                    _buildProfile.mainOldFileManifestPath = MainPackageBuildUtility.FindDefaultOldFileManifest(CreateContext());
-                                    EditorUtility.SetDirty(_buildProfile);
-                                    _logger.Info(string.IsNullOrEmpty(_buildProfile.mainOldFileManifestPath) ? "[主包补丁] 未找到可用旧清单。" : $"[主包补丁] 已关联旧清单：{_buildProfile.mainOldFileManifestPath}");
-                                });
-                            }
+                        if (GUILayout.Button("新建主包补丁发布并构建"))
+                            ScheduleBuildAction(() => RunMainPatchPipeline(true));
 
-                            if (GUILayout.Button("构建主包补丁包"))
-                            {
-                                ScheduleBuildAction(() => RunStep(new MainPatchPackageBuildStep(_buildProfile.mainOldFileManifestPath)));
-                            }
+                        using (new EditorGUI.DisabledScope(!GamePackageVersion.TryParse(_buildProfile.packageVersion, out GamePackageVersion current) || current.patch == 0))
+                        {
+                            if (GUILayout.Button($"构建当前主包补丁 · {_buildProfile.buildTarget} · {_buildProfile.packageVersion}"))
+                                ScheduleBuildAction(() => RunMainPatchPipeline(false));
                         }
                     }
                 }
@@ -401,7 +391,7 @@ namespace FRFrame.Editor
 
                         using (new EditorGUILayout.HorizontalScope())
                         {
-                            if (GUILayout.Button("自动关联最新 zip"))
+                            if (GUILayout.Button("关联当前平台和版本的 ZIP"))
                             {
                                 ScheduleBuildAction(() =>
                                 {
@@ -409,7 +399,7 @@ namespace FRFrame.Editor
                                     _buildProfile.publishMainPackageZipPath = MainPackageBuildUtility.FindLatestMainPackageZip(context);
                                     _buildProfile.publishGamePackageZipPaths = MainPackageBuildUtility.FindLatestGamePackageZips(context);
                                     EditorUtility.SetDirty(_buildProfile);
-                                    _logger.Info("[发布聚合包] 已自动关联最新主包和游戏包 zip。");
+                                    _logger.Info("[发布聚合包] 已关联当前平台已构建的主包和游戏包。");
                                 });
                             }
 
@@ -516,16 +506,26 @@ namespace FRFrame.Editor
                     EditorGUILayout.LabelField("目标平台", target.ToString());
                     EditorGUILayout.LabelField("输出目录", outputRoot);
                     EditorGUILayout.HelpBox("构建 Player 是 Unity 可执行程序构建：Android 输出 APK，Windows 输出 exe，iOS 输出 Xcode 工程。", MessageType.Info);
-                    EditorGUILayout.HelpBox("完整主包流水线会按配置执行：准备目标平台和宏定义、HybridCLR、启动配置、DefaultPackage、生成主包整包 zip，并可选构建 Player。", MessageType.Info);
+                    EditorGUILayout.HelpBox("完整主包流水线准备 HybridCLR 和启动配置，可选构建 Player，成功后归档主包整包。", MessageType.Info);
 
                     if (GUILayout.Button("构建 DefaultPackage 并构建 Player", GUILayout.Height(30f)))
                     {
                         ScheduleBuildAction(RunPlayerBuildPipeline);
                     }
 
-                    if (GUILayout.Button("执行主包完整流水线", GUILayout.Height(30f)))
+                    using (new EditorGUI.DisabledScope(_buildProfile == null))
                     {
-                        ScheduleBuildAction(RunFullPipeline);
+                        if (GUILayout.Button("新建主包整包发布并构建", GUILayout.Height(30f)))
+                            ScheduleBuildAction(() => RunFullPipeline(true));
+
+                        if (_buildProfile != null)
+                        {
+                            using (new EditorGUI.DisabledScope(!GamePackageVersion.TryParse(_buildProfile.packageVersion, out GamePackageVersion current) || current.patch != 0))
+                            {
+                                if (GUILayout.Button($"构建当前主包整包 · {target} · {_buildProfile.packageVersion}", GUILayout.Height(30f)))
+                                    ScheduleBuildAction(() => RunFullPipeline(false));
+                            }
+                        }
                     }
                 }
             }
@@ -664,11 +664,43 @@ namespace FRFrame.Editor
             }
         }
 
-        private void RunFullPipeline()
+        private void RunFullPipeline(bool startNewRelease)
         {
             FRFrameBuildContext context = CreateContext();
             FRFrameBuildProfile profile = context.BuildProfile;
-            FRFrameBuildPipeline pipeline = new FRFrameBuildPipeline();
+            FRFrameBuildPipeline pipeline = new FRFrameBuildPipeline()
+                .Add(new FRFrameActionBuildStep("确定主包整包发布版本", stepContext => MainPackageBuildUtility.PrepareFullRelease(stepContext, startNewRelease)));
+            AddMainPackagePlatformSteps(pipeline, profile);
+            pipeline.Add(new BootstrapConfigExportBuildStep());
+
+            if (profile.buildPlayer)
+            {
+                AddDefaultYooAssetBuildStepIfNeeded(pipeline, profile, retryRelease: !startNewRelease);
+                pipeline.Add(new FRFrameActionBuildStep("刷新构建输入资源", _ => AssetDatabase.Refresh()));
+                pipeline.Add(new FRFramePlayerBuildStep(versionedRelease: true));
+            }
+
+            pipeline.Add(new MainFullPackageBuildStep(prepared: true));
+            FRFrameBuildStepResult result = pipeline.Execute(context);
+            if (result.Success)
+                _logger.Info($"[主包构建] 完整流水线完成，{result.ElapsedSeconds:F2}s");
+        }
+
+        private void RunMainPatchPipeline(bool startNewRelease)
+        {
+            FRFrameBuildContext context = CreateContext();
+            var patchStep = new MainPatchPackageBuildStep(context.BuildProfile.mainOldFileManifestPath, startNewRelease: startNewRelease);
+            FRFrameBuildPipeline pipeline = new FRFrameBuildPipeline()
+                .Add(new FRFrameActionBuildStep("确定主包补丁发布版本及旧清单", patchStep.Prepare));
+            AddMainPackagePlatformSteps(pipeline, context.BuildProfile);
+            pipeline.Add(patchStep);
+            FRFrameBuildStepResult result = pipeline.Execute(context);
+            if (result.Success)
+                _logger.Info($"[主包构建] 补丁流水线完成，{result.ElapsedSeconds:F2}s");
+        }
+
+        private static void AddMainPackagePlatformSteps(FRFrameBuildPipeline pipeline, FRFrameBuildProfile profile)
+        {
             pipeline.Add(new FRFramePrepareBuildSettingsStep());
             pipeline.Add(new FRFrameLogBuildStep());
 
@@ -683,34 +715,12 @@ namespace FRFrame.Editor
                     pipeline.Add(new FRFrameActionBuildStep("复制主包 HybridCLR 到 StreamingAssets 和 GameRes", stepContext => HybridCLRBuildHelper.ExecuteCopyMainHotFixToStreamingAssetsAndGameRes(stepContext.BuildTarget, GetGameHotUpdateAssemblies(stepContext.BuildProfile))));
                 }
             }
-
-            if (profile.exportBootstrap)
-            {
-                pipeline.Add(new BootstrapConfigExportBuildStep());
-            }
-
-            pipeline.Add(new MainFullPackageBuildStep());
-
-            if (profile.buildPlayer)
-            {
-                AddDefaultYooAssetBuildStepIfNeeded(pipeline, profile);
-                pipeline.Add(new FRFrameActionBuildStep("刷新构建输入资源", _ => AssetDatabase.Refresh()));
-                pipeline.Add(new FRFramePlayerBuildStep());
-            }
-
-            FRFrameBuildStepResult result = pipeline.Execute(context);
-            if (result.Success)
-            {
-                _logger.Info($"[主包构建] 完整流水线完成，{result.ElapsedSeconds:F2}s");
-            }
         }
 
-        private static void AddDefaultYooAssetBuildStepIfNeeded(FRFrameBuildPipeline pipeline, FRFrameBuildProfile profile)
+        private static void AddDefaultYooAssetBuildStepIfNeeded(FRFrameBuildPipeline pipeline, FRFrameBuildProfile profile, bool retryRelease = false)
         {
             if (profile.buildDefaultYooAsset)
-            {
-                pipeline.Add(new DefaultYooAssetPackageBuildStep());
-            }
+                pipeline.Add(new DefaultYooAssetPackageBuildStep(retryRelease: retryRelease));
         }
 
         private static IEnumerable<string> GetGameHotUpdateAssemblies(FRFrameBuildProfile profile)
@@ -802,13 +812,9 @@ namespace FRFrame.Editor
 
         private string GetPublishRecordsRoot()
         {
-            if (_buildProfile == null)
-            {
-                return Path.GetFullPath(Path.Combine("BuildOutput", "PublishPackage"));
-            }
-
-            string outputRoot = string.IsNullOrEmpty(_buildProfile.publishOutputRoot) ? GetRecordsRoot() : _buildProfile.publishOutputRoot;
-            return Path.GetFullPath(Path.Combine(outputRoot, "PublishPackage"));
+            return Path.GetFullPath(_buildProfile == null
+                ? Path.Combine("BuildOutput", EditorUserBuildSettings.activeBuildTarget.ToString(), "PublishPackage")
+                : MainPackageBuildUtility.GetPublishOutputDirectory(CreateContext()));
         }
 
         private FRFrameGamePackageBuildWindow GetGamePackagePanel()

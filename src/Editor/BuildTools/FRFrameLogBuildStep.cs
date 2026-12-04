@@ -24,7 +24,7 @@ namespace FRFrame.Editor
                 return FRFrameBuildStepResult.Failed("Build profile is null.");
             }
 
-            NamedBuildTarget namedBuildTarget = NamedBuildTarget.FromBuildTargetGroup(profile.buildTargetGroup);
+            NamedBuildTarget namedBuildTarget = NamedBuildTarget.FromBuildTargetGroup(BuildPipeline.GetBuildTargetGroup(context.BuildTarget));
             HashSet<string> defines = FRLogScriptingDefineSymbols.ReadDefines(namedBuildTarget);
             if (profile.logDefineMode == FRBuildLogDefineMode.Custom)
             {

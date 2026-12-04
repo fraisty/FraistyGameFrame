@@ -61,9 +61,9 @@ namespace FRFrame.Editor
                 buildProfile.buildTarget,
                 outputRoot,
                 logger);
+            bool startNewRelease = !Environment.GetCommandLineArgs().Contains("-frCurrentRelease", StringComparer.OrdinalIgnoreCase);
             FRFrameBuildPipeline pipeline = new FRFrameBuildPipeline()
-                .Add(new FRFramePrepareBuildSettingsStep())
-                .Add(new GameFullPackageBuildStep());
+                .Add(new GameFullPackageBuildStep(startNewRelease: startNewRelease));
 
             FRFrameBuildStepResult result = pipeline.Execute(context);
             if (!result.Success)

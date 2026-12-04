@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
-using Unity.SharpZipLib.Utils;
 using UnityEditor;
 using UnityEngine;
 
@@ -20,22 +19,34 @@ namespace FRFrame.Editor
         public static string BuildPublishPackage(FRFrameBuildContext context)
         {
             FRFrameBuildProfile profile = RequireBuildProfile(context);
-            if (string.IsNullOrEmpty(profile.publishMainPackageZipPath) || !File.Exists(profile.publishMainPackageZipPath))
-            {
-                throw new FileNotFoundException("发布聚合包需要先选择主包 zip。", profile.publishMainPackageZipPath);
-            }
-
             string version = GamePackageVersion.Parse(profile.packageVersion).ToString();
-            string stageRoot = Path.Combine(GetPublishOutputDirectory(context, profile), "Stage", version);
+            string mainZipPath = profile.publishMainPackageZipPath;
+            if (string.IsNullOrEmpty(mainZipPath))
+                throw new InvalidOperationException("发布聚合包需要先选择当前平台的主包 ZIP。");
+
+            var mainManifest = FRFramePackageRelease.ReadArchiveManifest<MainPackageBuildManifest>(mainZipPath, MainManifestFileName);
+            var mainPatchManifest = mainManifest == null
+                ? FRFramePackageRelease.ReadArchiveManifest<MainPatchBuildManifest>(mainZipPath, PatchManifestFileName)
+                : null;
+            FRFramePackageRelease.RequireTarget(mainManifest?.buildTarget ?? mainPatchManifest?.buildTarget, context.BuildTarget, mainZipPath);
+            if ((mainManifest?.version ?? mainPatchManifest?.toVersion) != version)
+                throw new InvalidOperationException($"请选择当前主包发布 {version} 的 ZIP：{mainZipPath}");
+
+            string outputDirectory = GetPublishOutputDirectory(context);
+            string publishBuild = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
+            string zipPath = FRFramePackageRelease.ArchivePath(Path.Combine(outputDirectory, version, publishBuild),
+                profile.publishPackageNamePattern.Replace("{Version}", version));
+            string stageRoot = Path.Combine(outputDirectory, "Stage", version);
             RecreateDirectory(stageRoot);
 
-            string mainZipName = Path.GetFileName(profile.publishMainPackageZipPath);
+            string mainZipName = Path.GetFileName(mainZipPath);
             string mainZipStagePath = Path.Combine(stageRoot, "MainPackage", mainZipName);
             Directory.CreateDirectory(Path.GetDirectoryName(mainZipStagePath));
-            File.Copy(profile.publishMainPackageZipPath, mainZipStagePath, true);
+            File.Copy(mainZipPath, mainZipStagePath);
 
             PublishPackageBuildManifest manifest = new PublishPackageBuildManifest
             {
+                buildTarget = context.BuildTarget.ToString(),
                 version = version,
                 buildTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
                 mainPackageZip = $"MainPackage/{mainZipName}"
@@ -43,19 +54,21 @@ namespace FRFrame.Editor
 
             string gamesRoot = Path.Combine(stageRoot, "Games");
             Directory.CreateDirectory(gamesRoot);
-            foreach (string gameZipPath in GetValidGameZipPaths(profile))
+            foreach (string gameZipPath in (profile.publishGamePackageZipPaths ?? Enumerable.Empty<string>()).Where(path => !string.IsNullOrEmpty(path)))
             {
+                var gameManifest = FRFramePackageRelease.ReadArchiveManifest<GamePackageBuildManifest>(gameZipPath, GamePackageBuildUtility.GameManifestFileName);
+                var gamePatchManifest = gameManifest == null
+                    ? FRFramePackageRelease.ReadArchiveManifest<GamePatchBuildManifest>(gameZipPath, GamePackageBuildUtility.PatchManifestFileName)
+                    : null;
+                FRFramePackageRelease.RequireTarget(gameManifest?.buildTarget ?? gamePatchManifest?.buildTarget, context.BuildTarget, gameZipPath);
+
                 string gameZipName = Path.GetFileName(gameZipPath);
-                File.Copy(gameZipPath, Path.Combine(gamesRoot, gameZipName), true);
+                File.Copy(gameZipPath, Path.Combine(gamesRoot, gameZipName));
                 manifest.gamePackageZips.Add($"Games/{gameZipName}");
             }
 
             WriteJson(Path.Combine(stageRoot, PublishManifestFileName), manifest);
-            string outputDirectory = GetPublishOutputDirectory(context, profile);
-            Directory.CreateDirectory(outputDirectory);
-            string zipPath = Path.Combine(outputDirectory, profile.publishPackageNamePattern.Replace("{Version}", version));
-            DeleteFileIfExists(zipPath);
-            ZipUtility.CompressFolderToZip(zipPath, string.Empty, stageRoot);
+            FRFramePackageRelease.WriteArchive(zipPath, stageRoot);
             context.Logger.Info($"[PublishPackage] Output: {zipPath}");
             AssetDatabase.Refresh();
             return zipPath;
@@ -63,123 +76,133 @@ namespace FRFrame.Editor
 
         public static string FindLatestMainPackageZip(FRFrameBuildContext context)
         {
-            return FindLatestZip(Path.Combine(context.OutputRoot, "MainPackage"), "MainPackage_*.zip");
+            GamePackageVersion version = GamePackageVersion.Parse(RequireBuildProfile(context).packageVersion);
+            return FRFramePackageRelease.FindArchive(GetMainOutputDirectory(context), version.ToString(), version.patch != 0);
         }
 
         public static List<string> FindLatestGamePackageZips(FRFrameBuildContext context)
         {
             List<string> result = new List<string>();
-            if (context.BuildProfile?.selectedGameProfiles == null)
-            {
-                return result;
-            }
-
-            foreach (GameBuildProfile gameProfile in context.BuildProfile.selectedGameProfiles)
+            foreach (GameBuildProfile gameProfile in RequireBuildProfile(context).selectedGameProfiles ?? Enumerable.Empty<GameBuildProfile>())
             {
                 if (gameProfile == null)
-                {
                     continue;
-                }
 
-                string outputRoot = string.IsNullOrEmpty(gameProfile.outputRoot) ? context.OutputRoot : gameProfile.outputRoot;
-                string gameDirectoryName = string.IsNullOrEmpty(gameProfile.gameId) ? GetYooAssetPackageName(gameProfile) : gameProfile.gameId;
-                string zipPath = FindLatestZip(Path.Combine(outputRoot, gameDirectoryName), "*.zip");
+                GamePackageVersion version = GamePackageVersion.Parse(gameProfile.packageVersion);
+                string root = GamePackageBuildUtility.GetGameOutputDirectory(context, gameProfile);
+                string zipPath = FRFramePackageRelease.FindArchive(root, version.ToString(), version.patch != 0);
                 if (!string.IsNullOrEmpty(zipPath))
-                {
                     result.Add(zipPath);
-                }
+                else
+                    context.Logger.Warning($"[PublishPackage] {context.BuildTarget} 尚无 {gameProfile.gameId} 当前版本 {version} 的 ZIP，未自动选入。");
             }
 
             return result;
         }
 
-        private static List<string> GetValidGameZipPaths(FRFrameBuildProfile profile)
+        internal static void PrepareFullRelease(FRFrameBuildContext context, bool startNewRelease)
         {
-            profile.publishGamePackageZipPaths ??= new List<string>();
-            return profile.publishGamePackageZipPaths
-                .Where(path => !string.IsNullOrEmpty(path) && File.Exists(path))
-                .ToList();
-        }
-
-        private static string FindLatestZip(string root, string pattern)
-        {
-            if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
+            FRFrameBuildProfile profile = RequireBuildProfile(context);
+            string version = FRFramePackageRelease.FullVersion(profile.packageVersion, startNewRelease).ToString();
+            FRFramePackageRelease.RequireUnbuilt(GetMainOutputDirectory(context), version, false);
+            if (startNewRelease)
             {
-                return string.Empty;
+                profile.packageVersion = version;
+                FRFramePackageRelease.SaveVersion(profile, version, context.BuildTarget, context.Logger);
             }
-
-            string[] files = Directory.GetFiles(root, pattern, SearchOption.TopDirectoryOnly);
-            if (files.Length == 0)
-            {
-                files = Directory.GetFiles(root, "*.zip", SearchOption.TopDirectoryOnly);
-            }
-
-            return files.OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault() ?? string.Empty;
         }
 
         public static string BuildFullPackage(FRFrameBuildContext context)
         {
-            FRFrameBuildProfile profile = RequireBuildProfile(context);
-            profile.packageVersion = GamePackageVersion.Parse(profile.packageVersion).NextFull().ToString();
-            EditorUtility.SetDirty(profile);
-            AssetDatabase.SaveAssets();
+            return BuildFullPackage(context, startNewRelease: true);
+        }
 
-            string stageRoot = GetStageRoot(context, profile.packageVersion);
+        public static string BuildFullPackage(FRFrameBuildContext context, bool startNewRelease)
+        {
+            PrepareFullRelease(context, startNewRelease);
+            BootstrapConfigExporter.Export(context);
+            return BuildPreparedFullPackage(context);
+        }
+
+        internal static string BuildPreparedFullPackage(FRFrameBuildContext context)
+        {
+            FRFrameBuildProfile profile = context.BuildProfile;
+            string version = profile.packageVersion;
+            string stageRoot = GetStageRoot(context, version);
             RecreateDirectory(stageRoot);
             BuildStage(context, stageRoot);
 
-            MainPackageBuildManifest manifest = CreateMainManifest(profile);
+            MainPackageBuildManifest manifest = CreateMainManifest(context);
             manifest.files = CreateFileManifest(stageRoot);
             WriteJson(Path.Combine(stageRoot, MainManifestFileName), manifest);
             WriteJson(Path.Combine(stageRoot, FileManifestFileName), new MainPackageFileManifest { files = manifest.files });
 
             string outputDirectory = GetMainOutputDirectory(context);
-            Directory.CreateDirectory(outputDirectory);
-            if (profile.clearHistoryMainFullPackages)
-            {
-                DeleteHistoryFullPackageFiles(outputDirectory, profile, context.Logger);
-            }
-
-            string zipPath = Path.Combine(outputDirectory, ResolveMainFullPackageName(profile));
-            DeleteFileIfExists(zipPath);
-            ZipUtility.CompressFolderToZip(zipPath, string.Empty, stageRoot);
+            string zipPath = FRFramePackageRelease.ArchivePath(FRFramePackageRelease.ArchiveDirectory(outputDirectory, version, false), ResolveMainFullPackageName(profile));
+            FRFramePackageRelease.WriteArchive(zipPath, stageRoot);
             WriteFullPackageRecord(context, stageRoot, zipPath, manifest.files.Count);
+            if (profile.clearHistoryMainFullPackages)
+                FRFramePackageRelease.DeleteOlderFullArchives(outputDirectory, version, context.Logger);
+
             context.Logger.Info($"[MainFullPackage] Output: {zipPath}");
             AssetDatabase.Refresh();
             return zipPath;
         }
 
-        public static string BuildPatchPackage(FRFrameBuildContext context, string oldFileManifestPath)
+        public static string BuildPatchPackage(FRFrameBuildContext context, string oldFileManifestPath, bool startNewRelease = true)
         {
-            if (string.IsNullOrEmpty(oldFileManifestPath) || !File.Exists(oldFileManifestPath))
-            {
-                throw new FileNotFoundException("旧主包 file_manifest.json 不存在。", oldFileManifestPath);
-            }
+            var baseline = PreparePatchRelease(context, oldFileManifestPath, startNewRelease);
+            return BuildPreparedPatchPackage(context, baseline);
+        }
 
+        internal static (string Path, string Version, MainPackageFileManifest Files) PreparePatchRelease(
+            FRFrameBuildContext context, string oldFileManifestPath, bool startNewRelease)
+        {
             FRFrameBuildProfile profile = RequireBuildProfile(context);
-            string fromVersion = GetVersionFromManifestPath(oldFileManifestPath);
-            GamePackageVersion oldVersion = GamePackageVersion.Parse(fromVersion);
-            GamePackageVersion nextVersion = GamePackageVersion.Parse(profile.packageVersion).NextPatch();
-            if (!oldVersion.IsSameMajor(nextVersion))
+            GamePackageVersion targetVersion = FRFramePackageRelease.PatchVersion(profile.packageVersion, startNewRelease);
+            string outputDirectory = GetMainOutputDirectory(context);
+            FRFramePackageRelease.RequireUnbuilt(outputDirectory, targetVersion.ToString(), true);
+            if (string.IsNullOrEmpty(oldFileManifestPath))
+                oldFileManifestPath = FRFramePackageRelease.FindPatchBaseline(outputDirectory, targetVersion, FileManifestFileName);
+            if (!File.Exists(oldFileManifestPath))
+                throw new FileNotFoundException($"未找到 {context.BuildTarget} 的旧主包清单。请先构建该平台整包，或选择同平台的旧清单。", oldFileManifestPath);
+
+            string summaryPath = Path.Combine(Path.GetDirectoryName(oldFileManifestPath), MainManifestFileName);
+            var baseline = JsonUtility.FromJson<MainPackageBuildManifest>(File.ReadAllText(summaryPath));
+            FRFramePackageRelease.RequireTarget(baseline?.buildTarget, context.BuildTarget, summaryPath);
+            string fromVersion = baseline.version;
+            if (!FRFramePackageRelease.CanPatchFrom(GamePackageVersion.Parse(fromVersion), targetVersion))
+                throw new InvalidOperationException($"主包补丁要求同一大版本且来源早于目标：{fromVersion} → {targetVersion}。");
+
+            var oldManifest = JsonUtility.FromJson<MainPackageFileManifest>(File.ReadAllText(oldFileManifestPath));
+            if (oldManifest?.files == null)
+                throw new InvalidDataException($"主包旧文件清单无效：{oldFileManifestPath}");
+
+            if (startNewRelease)
             {
-                throw new InvalidOperationException($"主包大版本已变化，不能构建补丁包：旧版本 {fromVersion}，当前版本 {nextVersion}。请构建主包整包。");
+                profile.packageVersion = targetVersion.ToString();
+                FRFramePackageRelease.SaveVersion(profile, profile.packageVersion, context.BuildTarget, context.Logger);
             }
 
-            profile.packageVersion = nextVersion.ToString();
-            EditorUtility.SetDirty(profile);
-            AssetDatabase.SaveAssets();
+            return (oldFileManifestPath, fromVersion, oldManifest);
+        }
 
+        internal static string BuildPreparedPatchPackage(FRFrameBuildContext context,
+            (string Path, string Version, MainPackageFileManifest Files) baseline)
+        {
+            FRFrameBuildProfile profile = context.BuildProfile;
+            string fromVersion = baseline.Version;
+            BootstrapConfigExporter.Export(context);
             string fullStageRoot = GetStageRoot(context, profile.packageVersion);
             RecreateDirectory(fullStageRoot);
             BuildStage(context, fullStageRoot);
 
-            MainPackageBuildManifest manifest = CreateMainManifest(profile);
+            MainPackageBuildManifest manifest = CreateMainManifest(context);
             manifest.files = CreateFileManifest(fullStageRoot);
             WriteJson(Path.Combine(fullStageRoot, MainManifestFileName), manifest);
             WriteJson(Path.Combine(fullStageRoot, FileManifestFileName), new MainPackageFileManifest { files = manifest.files });
 
-            MainPackageFileManifest oldManifest = JsonUtility.FromJson<MainPackageFileManifest>(File.ReadAllText(oldFileManifestPath));
-            List<MainPackageFileRecord> oldFiles = oldManifest?.files ?? new List<MainPackageFileRecord>();
+            List<MainPackageFileRecord> oldFiles = baseline.Files.files;
             List<MainPackageFileRecord> newFiles = CreateFileManifest(fullStageRoot);
             Dictionary<string, MainPackageFileRecord> oldFileMap = oldFiles.ToDictionary(file => file.path);
             Dictionary<string, MainPackageFileRecord> newFileMap = newFiles.ToDictionary(file => file.path);
@@ -200,6 +223,7 @@ namespace FRFrame.Editor
 
             MainPatchBuildManifest patchManifest = new MainPatchBuildManifest
             {
+                buildTarget = context.BuildTarget.ToString(),
                 fromVersion = fromVersion,
                 toVersion = profile.packageVersion,
                 buildTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
@@ -208,57 +232,18 @@ namespace FRFrame.Editor
             };
             WriteJson(Path.Combine(patchRoot, PatchManifestFileName), patchManifest);
 
-            string outputDirectory = GetMainOutputDirectory(context);
-            Directory.CreateDirectory(outputDirectory);
-            string zipPath = Path.Combine(outputDirectory, ResolveMainPatchPackageName(profile, fromVersion));
-            DeleteFileIfExists(zipPath);
-            ZipUtility.CompressFolderToZip(zipPath, string.Empty, patchRoot);
-            WritePatchPackageRecord(context, patchRoot, zipPath, oldFileManifestPath, patchManifest, newFiles.Count);
+            string zipPath = FRFramePackageRelease.ArchivePath(FRFramePackageRelease.ArchiveDirectory(GetMainOutputDirectory(context), profile.packageVersion, true), ResolveMainPatchPackageName(profile, fromVersion));
+            FRFramePackageRelease.WriteArchive(zipPath, patchRoot);
+            WritePatchPackageRecord(context, patchRoot, zipPath, baseline.Path, patchManifest, newFiles.Count);
             context.Logger.Info($"[MainPatchPackage] Output: {zipPath}");
             AssetDatabase.Refresh();
             return zipPath;
         }
 
-        public static string FindDefaultOldFileManifest(FRFrameBuildContext context)
+        public static string FindDefaultOldFileManifest(FRFrameBuildContext context, bool startNewRelease = true)
         {
-            FRFrameBuildProfile profile = RequireBuildProfile(context);
-            string currentVersion = profile.packageVersion;
-            string currentManifest = Path.Combine(GetStageRoot(context, currentVersion), FileManifestFileName);
-            if (File.Exists(currentManifest))
-            {
-                return currentManifest;
-            }
-
-            GamePackageVersion version = GamePackageVersion.Parse(currentVersion);
-            string stageRoot = Path.Combine(GetMainOutputDirectory(context), "Stage");
-            if (!Directory.Exists(stageRoot))
-            {
-                return string.Empty;
-            }
-
-            return Directory.GetFiles(stageRoot, FileManifestFileName, SearchOption.AllDirectories)
-                .Where(path => IsValidOldManifest(path, version))
-                .OrderByDescending(path => GetManifestVersion(path).full)
-                .ThenByDescending(path => GetManifestVersion(path).patch)
-                .ThenByDescending(File.GetLastWriteTimeUtc)
-                .FirstOrDefault() ?? string.Empty;
-        }
-
-        private static bool IsValidOldManifest(string path, GamePackageVersion currentVersion)
-        {
-            if (string.IsNullOrEmpty(path))
-            {
-                return false;
-            }
-
-            GamePackageVersion manifestVersion = GetManifestVersion(path);
-            return manifestVersion.IsSameMajor(currentVersion);
-        }
-
-        private static GamePackageVersion GetManifestVersion(string path)
-        {
-            string versionDirectory = new DirectoryInfo(Path.GetDirectoryName(path)).Name;
-            return GamePackageVersion.TryParse(versionDirectory, out GamePackageVersion version) ? version : GamePackageVersion.Default;
+            GamePackageVersion target = FRFramePackageRelease.PatchVersion(RequireBuildProfile(context).packageVersion, startNewRelease);
+            return FRFramePackageRelease.FindPatchBaseline(GetMainOutputDirectory(context), target, FileManifestFileName);
         }
 
         public static string GetStageRoot(FRFrameBuildContext context, string version)
@@ -268,16 +253,16 @@ namespace FRFrame.Editor
 
         private static void BuildStage(FRFrameBuildContext context, string stageRoot)
         {
-            BootstrapConfigExporter.Export(context);
             CopyDirectory("Assets/StreamingAssets/HotFix", Path.Combine(stageRoot, "HotFix"), context.Logger, true);
             CopyDirectory(Path.Combine(Application.streamingAssetsPath, BootstrapFileNames.DirectoryName), Path.Combine(stageRoot, BootstrapFileNames.DirectoryName), context.Logger, false);
         }
 
-        private static MainPackageBuildManifest CreateMainManifest(FRFrameBuildProfile profile)
+        private static MainPackageBuildManifest CreateMainManifest(FRFrameBuildContext context)
         {
             return new MainPackageBuildManifest
             {
-                version = profile.packageVersion,
+                buildTarget = context.BuildTarget.ToString(),
+                version = context.BuildProfile.packageVersion,
                 buildTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
             };
         }
@@ -366,28 +351,6 @@ namespace FRFrame.Editor
             Directory.CreateDirectory(path);
         }
 
-        private static void DeleteFileIfExists(string path)
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-            }
-        }
-
-        private static void DeleteHistoryFullPackageFiles(string outputDirectory, FRFrameBuildProfile profile, FRFrameBuildLogger logger)
-        {
-            string prefix = ResolveMainFullPackageName(profile).Split(new[] { profile.packageVersion }, StringSplitOptions.None)[0];
-            foreach (string file in Directory.GetFiles(outputDirectory, "*.zip", SearchOption.TopDirectoryOnly))
-            {
-                string fileName = Path.GetFileName(file);
-                if (fileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    File.Delete(file);
-                    logger.Info($"[MainFullPackage] 历史整包已删除：{file}");
-                }
-            }
-        }
-
         private static void WriteJson(string path, object value)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -432,7 +395,7 @@ namespace FRFrame.Editor
 
         private static void WriteBuildRecord(FRFrameBuildContext context, MainPackageBuildRecord record)
         {
-            string historyPath = Path.Combine(context.OutputRoot, "BuildRecords", "MainPackage", "build_history.json");
+            string historyPath = Path.Combine(GetMainOutputDirectory(context), "build_history.json");
             MainPackageBuildHistory history = File.Exists(historyPath)
                 ? JsonUtility.FromJson<MainPackageBuildHistory>(File.ReadAllText(historyPath))
                 : new MainPackageBuildHistory();
@@ -442,9 +405,9 @@ namespace FRFrame.Editor
             WriteJson(historyPath, history);
         }
 
-        private static string GetMainOutputDirectory(FRFrameBuildContext context)
+        internal static string GetMainOutputDirectory(FRFrameBuildContext context)
         {
-            return Path.Combine(context.OutputRoot, "MainPackage");
+            return Path.Combine(FRFramePackageRelease.TargetDirectory(context.OutputRoot, context.BuildTarget), "MainPackage");
         }
 
         private static string GetPatchStageRoot(FRFrameBuildContext context, string version)
@@ -452,15 +415,11 @@ namespace FRFrame.Editor
             return Path.Combine(GetMainOutputDirectory(context), "PatchStage", version);
         }
 
-        private static string GetPublishOutputDirectory(FRFrameBuildContext context, FRFrameBuildProfile profile)
+        internal static string GetPublishOutputDirectory(FRFrameBuildContext context)
         {
-            string outputRoot = string.IsNullOrEmpty(profile.publishOutputRoot) ? context.OutputRoot : profile.publishOutputRoot;
-            return Path.Combine(outputRoot, "PublishPackage");
-        }
-
-        private static string GetYooAssetPackageName(GameBuildProfile profile)
-        {
-            return string.IsNullOrEmpty(profile.yooAssetPackageName) ? profile.packageName : profile.yooAssetPackageName;
+            string customRoot = RequireBuildProfile(context).publishOutputRoot;
+            string root = string.IsNullOrEmpty(customRoot) ? context.OutputRoot : customRoot;
+            return Path.Combine(FRFramePackageRelease.TargetDirectory(root, context.BuildTarget), "PublishPackage");
         }
 
         private static string ResolveMainFullPackageName(FRFrameBuildProfile profile)
@@ -473,22 +432,6 @@ namespace FRFrame.Editor
             return profile.mainPatchPackageNamePattern
                 .Replace("{FromVersion}", fromVersion)
                 .Replace("{ToVersion}", profile.packageVersion);
-        }
-
-        private static string GetVersionFromManifestPath(string manifestPath)
-        {
-            string directoryPath = Path.GetDirectoryName(manifestPath);
-            string mainManifestPath = Path.Combine(directoryPath, MainManifestFileName);
-            if (File.Exists(mainManifestPath))
-            {
-                MainPackageBuildManifest manifest = JsonUtility.FromJson<MainPackageBuildManifest>(File.ReadAllText(mainManifestPath));
-                if (manifest != null && GamePackageVersion.TryParse(manifest.version, out _))
-                {
-                    return manifest.version;
-                }
-            }
-
-            return new DirectoryInfo(directoryPath).Name;
         }
 
         private static FRFrameBuildProfile RequireBuildProfile(FRFrameBuildContext context)

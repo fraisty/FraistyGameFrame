@@ -7,6 +7,7 @@ namespace FRFrame.Editor
     [Serializable]
     public sealed class GamePackageBuildManifest
     {
+        public string buildTarget;
         public string gameId;
         public string displayName;
         public string packageName;
@@ -29,6 +30,7 @@ namespace FRFrame.Editor
     [Serializable]
     public sealed class GamePatchBuildManifest
     {
+        public string buildTarget;
         public string gameId;
         public string fromVersion;
         public string toVersion;

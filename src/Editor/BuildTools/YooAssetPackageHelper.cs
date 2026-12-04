@@ -53,7 +53,7 @@ public static class YooAssetPackageHelper
         }
     }
 
-    public static string ExecuteBuildYooAssetPackage(FRFrame.Editor.FRFrameBuildContext context, FRFrame.Editor.GameBuildProfile profile)
+    public static string ExecuteBuildYooAssetPackage(FRFrame.Editor.FRFrameBuildContext context, FRFrame.Editor.GameBuildProfile profile, bool retryRelease = false)
     {
         if (context == null)
         {
@@ -79,7 +79,7 @@ public static class YooAssetPackageHelper
         string versionOutputPath = Path.Combine(outputRoot, YooAssetConfigs.GetPlatformName(), packageName, packageVersion);
         if (Directory.Exists(versionOutputPath))
         {
-            if (!profile.yooAssetOverwriteOutput)
+            if (!profile.yooAssetOverwriteOutput && !retryRelease)
             {
                 throw new InvalidOperationException($"YooAsset package output already exists: {versionOutputPath}");
             }

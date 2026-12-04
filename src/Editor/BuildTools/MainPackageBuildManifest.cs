@@ -7,6 +7,7 @@ namespace FRFrame.Editor
     [Serializable]
     public sealed class MainPackageBuildManifest
     {
+        public string buildTarget;
         public string version;
         public string buildTime;
         public List<MainPackageFileRecord> files = new List<MainPackageFileRecord>();
@@ -29,6 +30,7 @@ namespace FRFrame.Editor
     [Serializable]
     public sealed class MainPatchBuildManifest
     {
+        public string buildTarget;
         public string fromVersion;
         public string toVersion;
         public string buildTime;
@@ -39,6 +41,7 @@ namespace FRFrame.Editor
     [Serializable]
     public sealed class PublishPackageBuildManifest
     {
+        public string buildTarget;
         public string version;
         public string buildTime;
         public string mainPackageZip;
