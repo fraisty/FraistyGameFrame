@@ -155,12 +155,15 @@ namespace FRFrame.Gameplay.Unity
             _pendingCombatText.Clear();
             foreach(var playback in new List<Playback>(_channels.Values))playback.Dispose();_channels.Clear();
             DisposeQueues();
-            _hostPose?.Dispose();
-            _activeTint?.Dispose();
-            foreach(var cue in _cues.ToArray())cue.Dispose();
-            foreach(var text in _floating.ToArray())text.Dispose();
-            DisposeEffectPresentation();
-            _ownedPool?.ClearAll();_ownedAudio?.Destroy();
+            try { _hostPose?.Dispose(); }
+            finally
+            {
+                _activeTint?.Dispose();
+                foreach(var cue in _cues.ToArray())cue.Dispose();
+                foreach(var text in _floating.ToArray())text.Dispose();
+                DisposeEffectPresentation();
+                _ownedPool?.ClearAll();_ownedAudio?.Destroy();
+            }
         }
         private sealed class Playback:IDisposable
         {

@@ -182,25 +182,28 @@ namespace FRFrame.Gameplay.Spine
             public void Dispose()
             {
                 if(_disposed)return;_disposed=true;
-                if(_entry!=null){_entry.Event-=OnEvent;_entry.Interrupt-=OnInterrupt;}
-                if(!_started||_component==null){_samplingLease?.Dispose();_samplingLease=null;return;}
-                if(_material!=null&&_previousMaterial!=null&&_component.CustomMaterialOverride.TryGetValue(_previousMaterial,out var currentMaterial)&&currentMaterial==_material)
-                {if(_hadOverride)_component.CustomMaterialOverride[_previousMaterial]=_previousOverride;else _component.CustomMaterialOverride.Remove(_previousMaterial);}
-                if(_restore&&_skin!=null&&ReferenceEquals(_component.Skeleton.Skin,_skin))
-                {_component.Skeleton.SetSkin(_previousSkin);_component.Skeleton.SetSlotsToSetupPose();}
-                // An external animation may have preempted this track. Preserve that new owner.
-                if(!_interrupted&&ReferenceEquals(_component.AnimationState.GetCurrent(_track),_entry))
+                try
                 {
-                    _component.AnimationState.ClearTrack(_track);
-                    if(_restore&&_previousAnimation!=null)
+                    if(_entry!=null){_entry.Event-=OnEvent;_entry.Interrupt-=OnInterrupt;}
+                    if(!_started||_component==null)return;
+                    if(_material!=null&&_previousMaterial!=null&&_component.CustomMaterialOverride.TryGetValue(_previousMaterial,out var currentMaterial)&&currentMaterial==_material)
+                    {if(_hadOverride)_component.CustomMaterialOverride[_previousMaterial]=_previousOverride;else _component.CustomMaterialOverride.Remove(_previousMaterial);}
+                    if(_restore&&_skin!=null&&ReferenceEquals(_component.Skeleton.Skin,_skin))
+                    {_component.Skeleton.SetSkin(_previousSkin);_component.Skeleton.SetSlotsToSetupPose();}
+                    // An external animation may have preempted this track. Preserve that new owner.
+                    if(!_interrupted&&ReferenceEquals(_component.AnimationState.GetCurrent(_track),_entry))
                     {
-                        var restored=_component.AnimationState.SetAnimation(_track,_previousAnimation,_previousLoop);
-                        restored.TrackTime=_previousTime;restored.MixDuration=0;
+                        _component.AnimationState.ClearTrack(_track);
+                        if(_restore&&_previousAnimation!=null)
+                        {
+                            var restored=_component.AnimationState.SetAnimation(_track,_previousAnimation,_previousLoop);
+                            restored.TrackTime=_previousTime;restored.MixDuration=0;
+                        }
+                        else _component.Skeleton.SetToSetupPose();
+                        _component.Update(0);_component.LateUpdate();
                     }
-                    else _component.Skeleton.SetToSetupPose();
-                    _component.Update(0);_component.LateUpdate();
                 }
-                _samplingLease?.Dispose();_samplingLease=null;
+                finally { _samplingLease?.Dispose(); _samplingLease=null; }
             }
         }
     
