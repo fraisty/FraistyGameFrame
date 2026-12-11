@@ -160,7 +160,7 @@ namespace FRFrame
         private int ClearBucket(ResourceKey key, ref List<Exception> failures)
         {
             if (!_buckets.TryGetValue(key, out var bucket)) return 0;
-            int destroyed = ClearBucketObjects(bucket, ref failures);
+            int destroyed = DrainBucket(bucket, int.MaxValue, ref failures);
             if (bucket.InactiveStack.Count == 0 && TryDestroyObject(bucket.Root ? bucket.Root.gameObject : null, ref failures))
             {
                 _buckets.Remove(key);
@@ -169,27 +169,21 @@ namespace FRFrame
             return destroyed;
         }
 
-        public int Trim(int maxRemoveCount = 0, string packageName = null)
+        public int Trim(int maxRemoveCount = 0, string packageName = null) => TrimCore(maxRemoveCount, packageName, null);
+
+        private int TrimCore(int maxRemoveCount, string packageName, Action<GameObject> destroyObject)
         {
+            List<Exception> failures = null;
+            int limit = maxRemoveCount <= 0 ? int.MaxValue : maxRemoveCount;
             int destroyed = 0;
-            foreach (var pair in _buckets)
+            foreach (var key in new List<ResourceKey>(_buckets.Keys))
             {
-                if (!string.IsNullOrEmpty(packageName) && pair.Key.PackageName != packageName)
-                    continue;
-                var bucket = pair.Value;
-                while (bucket.InactiveStack.Count > 0 && (maxRemoveCount <= 0 || destroyed < maxRemoveCount))
-                {
-                    var obj = bucket.InactiveStack.Pop();
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
-                    bucket.InactiveSet.Remove(obj);
-#endif
-                    if (obj != null)
-                    {
-                        DestroyPooledObject(obj);
-                        destroyed++;
-                    }
-                }
+                if (destroyed == limit) break;
+                if (!string.IsNullOrEmpty(packageName) && key.PackageName != packageName) continue;
+                if (_buckets.TryGetValue(key, out var bucket))
+                    destroyed += DrainBucket(bucket, limit - destroyed, ref failures, destroyObject);
             }
+            ThrowFailures(failures);
             return destroyed;
         }
 
@@ -259,23 +253,24 @@ namespace FRFrame
             return new List<GameObjectPoolPackageSnapshot>(map.Values);
         }
 
-        private int ClearBucketObjects(GameObjectPoolBucket bucket, ref List<Exception> failures)
+        private int DrainBucket(GameObjectPoolBucket bucket, int limit, ref List<Exception> failures, Action<GameObject> destroyObject = null)
         {
             int destroyed = 0;
             List<GameObject> remaining = null;
-            while (bucket.InactiveStack.Count > 0)
+            while (bucket.InactiveStack.Count > 0 && destroyed < limit)
             {
                 var obj = bucket.InactiveStack.Pop();
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                 bucket.InactiveSet.Remove(obj);
 #endif
                 if (!obj) continue;
-                if (DestroyPooledObject(obj, ref failures)) destroyed++;
+                if (DestroyPooledObject(obj, ref failures, destroyObject)) destroyed++;
                 else (remaining ??= new List<GameObject>()).Add(obj);
             }
             if (remaining != null)
-                foreach (var obj in remaining)
+                for (int i = remaining.Count - 1; i >= 0; i--)
                 {
+                    var obj = remaining[i];
                     bucket.InactiveStack.Push(obj);
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                     bucket.InactiveSet.Add(obj);
@@ -308,7 +303,7 @@ namespace FRFrame
             ThrowFailures(failures);
         }
 
-        private static bool DestroyPooledObject(GameObject obj, ref List<Exception> failures)
+        private static bool DestroyPooledObject(GameObject obj, ref List<Exception> failures, Action<GameObject> destroyObject = null)
         {
             if (!obj) return true;
             try
@@ -320,18 +315,21 @@ namespace FRFrame
                 }
             }
             catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
-            return TryDestroyObject(obj, ref failures);
+            return TryDestroyObject(obj, ref failures, destroyObject);
         }
 
-        private static bool TryDestroyObject(GameObject obj, ref List<Exception> failures)
+        private static bool TryDestroyObject(GameObject obj, ref List<Exception> failures, Action<GameObject> destroyObject = null)
         {
             if (!obj) return true;
             try { obj.SetActive(false); }
             catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
             try
             {
-                if (Application.isPlaying) Object.Destroy(obj);
+                if (destroyObject != null) destroyObject(obj);
+                else if (Application.isPlaying) Object.Destroy(obj);
                 else Object.DestroyImmediate(obj);
+                if (!Application.isPlaying && obj)
+                    throw new InvalidOperationException($"Unity did not destroy pooled object '{obj.name}'.");
                 return true;
             }
             catch (Exception error)

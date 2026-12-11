@@ -382,6 +382,63 @@ namespace FRFrame.Gameplay.Tests.UnityIntegration
             finally { UnityEngine.Object.DestroyImmediate(subject); }
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public void PlayablesOutputFailureRestoresControllerBeforeGraphRegistration(bool invalidateGraph)
+        {
+            var source = UnityEditor.AssetDatabase.LoadAssetAtPath<GameplayUnityAnimationAsset>(
+                "Assets/GameRes/GameplayValidation/FRFrameSkillLab/ValidationAssets/FRFrameSkillLab/AnimationPlayables.asset");
+            var subject = source.CreatePreviewSubject();
+            try
+            {
+                var animator = subject.GetComponentInChildren<Animator>();
+                var controller = animator.runtimeAnimatorController;
+                bool enabled = animator.enabled;
+                var definition = source.Build(new GameplayAuthoringBuildContext());
+                var context = new GameplayContext(new GameplaySourceId(1), new GameplayTargetData(default));
+                const System.Reflection.BindingFlags statics = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+                const System.Reflection.BindingFlags instance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                var graphs = (System.Collections.IDictionary)typeof(GameplayUnityAnimationData).GetField("OwnedGraphs", statics).GetValue(null);
+                var controllers = (System.Collections.IDictionary)typeof(GameplayUnityAnimationData).GetField("OwnedControllers", statics).GetValue(null);
+                var leases = (System.Collections.IDictionary)typeof(GameplayAnimationSubjectLease).GetField("States", statics).GetValue(null);
+                var baseline = (graphs.Count, controllers.Count, leases.Count);
+                using var player = definition.Create(subject, context);
+                var playerType = player.GetType();
+                var seek = playerType.GetMethod("SeekCore", instance);
+                var graphField = playerType.GetField("_graph", instance);
+                UnityEngine.Playables.PlayableGraph partialGraph = default;
+                var failure = new InvalidOperationException("injected Playables output binding failure");
+                Action beforeBinding = () =>
+                {
+                    Assert.That(animator.runtimeAnimatorController, Is.Null);
+                    Assert.That(graphs.Contains(animator) || controllers.Contains(animator), Is.False);
+                    Assert.That(leases.Contains(animator), Is.True);
+                    partialGraph = (UnityEngine.Playables.PlayableGraph)graphField.GetValue(player);
+                    Assert.That(partialGraph.GetOutputCount(), Is.EqualTo(1));
+                    if (invalidateGraph) partialGraph.Destroy();
+                    throw failure;
+                };
+                var error = Assert.Throws<System.Reflection.TargetInvocationException>(() => seek.Invoke(player, new object[] { 0f, beforeBinding }));
+                Assert.That(error.InnerException, Is.SameAs(failure));
+                Assert.That(partialGraph.IsValid(), Is.False);
+                Assert.That(animator.runtimeAnimatorController, Is.SameAs(controller));
+                Assert.That(animator.enabled, Is.EqualTo(enabled));
+                Assert.That((graphs.Count, controllers.Count, leases.Count), Is.EqualTo(baseline));
+
+                using (var replacement = definition.Create(subject, context))
+                {
+                    replacement.Seek(.5f);
+                    Assert.That(graphs[animator], Is.SameAs(replacement));
+                    Assert.That(subject.transform.localScale.x, Is.GreaterThan(1.1f));
+                    Assert.DoesNotThrow(player.Dispose);
+                    Assert.That(graphs[animator], Is.SameAs(replacement));
+                }
+                Assert.That(animator.runtimeAnimatorController, Is.SameAs(controller));
+                Assert.That((graphs.Count, controllers.Count, leases.Count), Is.EqualTo(baseline));
+            }
+            finally { UnityEngine.Object.DestroyImmediate(subject); }
+        }
+
         /// <summary>Guards priority rejection before allocation, replay cleanup, absolute loop event
         /// time and exactly-once cancellation. Visual clip correctness is verified in the permanent Lab.</summary>
         [Test]

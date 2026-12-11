@@ -105,6 +105,7 @@ namespace FRFrame.Gameplay.Unity
             private AnimatorStateInfo _previous;
             private RuntimeAnimatorController _controller;
             private bool _enabled,_fireEvents,_rootMotion,_keepState,_started,_disposed;
+            private bool _controllerDetached;
             private GameplayAnimationSubjectLease _samplingLease;
             private float _last=-1;
             private PlayableGraph _graph;
@@ -124,7 +125,9 @@ namespace FRFrame.Gameplay.Unity
             {_animator=animator;_clip=clip;_hash=Animator.StringToHash(state??"");_layer=layer;_backend=backend;Loop=loop;_restore=restore;_events=clip.events;_blend=blend;
              PlaybackSource=backend==global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.AnimatorState
                 ? $"Animator · {controllerName} / {state} / {clip.name} / Layer {layer}" : "Playables · "+clip.name+" / 整个 Animator";}
-            public void Seek(float seconds)
+            public void Seek(float seconds) => SeekCore(seconds, null);
+
+            private void SeekCore(float seconds, Action beforeOutputBinding)
             {
                 if(_disposed)return;
                 if(!float.IsFinite(seconds)||seconds<0)throw new ArgumentOutOfRangeException(nameof(seconds));
@@ -143,25 +146,13 @@ namespace FRFrame.Gameplay.Unity
                     _started=true;
                     if(_backend==global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip)
                     {
-                        _parameters=ParameterValue.Capture(_animator);
-                        _layerWeights=new float[_animator.layerCount];for(int i=0;i<_layerWeights.Length;i++)_layerWeights[i]=_animator.GetLayerWeight(i);
-                        // A disabled Animator does not consume graph output. Pause its ordinary
-                        // controller by detaching that controller, retaining an enabled graph target.
-                        _controller=_animator.runtimeAnimatorController;_animator.runtimeAnimatorController=null;_animator.enabled=true;
-                        _graph=PlayableGraph.Create("FRFrame animation lease");_graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
-                        _playable=AnimationClipPlayable.Create(_graph,_clip);
-                        _playable.SetApplyFootIK(false);_playable.SetApplyPlayableIK(false);_playable.SetSpeed(0);
-                        var output=AnimationPlayableOutput.Create(_graph,"Animation",_animator);
-                        if(_blend>0&&_controller!=null)
+                        try { StartPlayables(beforeOutputBinding); }
+                        catch (Exception error)
                         {
-                            var previousController=AnimatorControllerPlayable.Create(_graph,_controller);previousController.SetSpeed(0);
-                            foreach(var parameter in _parameters)parameter.Apply(previousController);
-                            for(int i=0;i<_layerWeights.Length;i++)previousController.SetLayerWeight(i,_layerWeights[i]);
-                            if(_previous.fullPathHash!=0)previousController.Play(_previous.fullPathHash,_layer,_previous.normalizedTime);
-                            _mixer=AnimationMixerPlayable.Create(_graph,2,true);_graph.Connect(previousController,0,_mixer,0);_graph.Connect(_playable,0,_mixer,1);output.SetSourcePlayable(_mixer);
+                            try { Dispose(); }
+                            catch (Exception cleanup) { throw new AggregateException(error, cleanup); }
+                            throw;
                         }
-                        else output.SetSourcePlayable(_playable);
-                        _graph.Play();OwnedGraphs[_animator]=this;OwnedControllers[_animator]=_controller;
                     }
                 }
                 float sample=Loop?seconds%Duration:Math.Min(seconds,Duration);
@@ -194,6 +185,44 @@ namespace FRFrame.Gameplay.Unity
                     }
                 }
             }
+
+            private void StartPlayables(Action beforeOutputBinding)
+            {
+                _parameters = ParameterValue.Capture(_animator);
+                _layerWeights = new float[_animator.layerCount];
+                for (int i = 0; i < _layerWeights.Length; i++) _layerWeights[i] = _animator.GetLayerWeight(i);
+                // Track the detach immediately. Creation of the graph and its outputs can fail before registration.
+                _controller = _animator.runtimeAnimatorController;
+                _controllerDetached = true;
+                _animator.runtimeAnimatorController = null;
+                _animator.enabled = true;
+
+                _graph = PlayableGraph.Create("FRFrame animation lease");
+                _graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+                _playable = AnimationClipPlayable.Create(_graph, _clip);
+                _playable.SetApplyFootIK(false);
+                _playable.SetApplyPlayableIK(false);
+                _playable.SetSpeed(0);
+                var output = AnimationPlayableOutput.Create(_graph, "Animation", _animator);
+                beforeOutputBinding?.Invoke();
+                if (_blend > 0 && _controller != null)
+                {
+                    var previousController = AnimatorControllerPlayable.Create(_graph, _controller);
+                    previousController.SetSpeed(0);
+                    foreach (var parameter in _parameters) parameter.Apply(previousController);
+                    for (int i = 0; i < _layerWeights.Length; i++) previousController.SetLayerWeight(i, _layerWeights[i]);
+                    if (_previous.fullPathHash != 0) previousController.Play(_previous.fullPathHash, _layer, _previous.normalizedTime);
+                    _mixer = AnimationMixerPlayable.Create(_graph, 2, true);
+                    _graph.Connect(previousController, 0, _mixer, 0);
+                    _graph.Connect(_playable, 0, _mixer, 1);
+                    output.SetSourcePlayable(_mixer);
+                }
+                else output.SetSourcePlayable(_playable);
+                _graph.Play();
+                OwnedGraphs[_animator] = this;
+                OwnedControllers[_animator] = _controller;
+            }
+
             public void Dispose() => DisposeCore(() => IsInterrupted);
 
             private void DisposeCore(Func<bool> queryInterruption)
@@ -219,7 +248,7 @@ namespace FRFrame.Gameplay.Unity
                     }
                     finally
                     {
-                        if (ownsGraph)
+                        if (ownsGraph && OwnedGraphs.TryGetValue(_animator, out owner) && ReferenceEquals(owner, this))
                         {
                             OwnedGraphs.Remove(_animator);
                             OwnedControllers.Remove(_animator);
@@ -227,9 +256,9 @@ namespace FRFrame.Gameplay.Unity
                     }
                     if (_started && _animator)
                     {
-                        bool restore = interrupted == false && (!playables || ownsGraph);
-                        // A failed query still permits restoring the controller this graph detached, if no replacement is bound.
-                        if (interrupted == null && ownsGraph) Attempt(() => restore = _animator.runtimeAnimatorController == null);
+                        bool restore = !playables && interrupted == false;
+                        if (_controllerDetached && (!ownsGraph || interrupted != true))
+                            Attempt(() => restore = !OwnedGraphs.ContainsKey(_animator) && _animator.runtimeAnimatorController == null);
                         if (playables && restore)
                         {
                             Attempt(() => _animator.runtimeAnimatorController = _controller);
@@ -251,6 +280,7 @@ namespace FRFrame.Gameplay.Unity
                 }
                 finally
                 {
+                    _controllerDetached = false;
                     var lease = _samplingLease;
                     _samplingLease = null;
                     if (lease != null) Attempt(lease.Dispose);

@@ -12183,7 +12183,7 @@ namespace FRFrame
         private int ClearBucket(ResourceKey key, ref List<Exception> failures)
         {
             if (!_buckets.TryGetValue(key, out var bucket)) return 0;
-            int destroyed = ClearBucketObjects(bucket, ref failures);
+            int destroyed = DrainBucket(bucket, int.MaxValue, ref failures);
             if (bucket.InactiveStack.Count == 0 && TryDestroyObject(bucket.Root ? bucket.Root.gameObject : null, ref failures))
             {
                 _buckets.Remove(key);
@@ -12192,27 +12192,21 @@ namespace FRFrame
             return destroyed;
         }
 
-        public int Trim(int maxRemoveCount = 0, string packageName = null)
+        public int Trim(int maxRemoveCount = 0, string packageName = null) => TrimCore(maxRemoveCount, packageName, null);
+
+        private int TrimCore(int maxRemoveCount, string packageName, Action<GameObject> destroyObject)
         {
+            List<Exception> failures = null;
+            int limit = maxRemoveCount <= 0 ? int.MaxValue : maxRemoveCount;
             int destroyed = 0;
-            foreach (var pair in _buckets)
+            foreach (var key in new List<ResourceKey>(_buckets.Keys))
             {
-                if (!string.IsNullOrEmpty(packageName) && pair.Key.PackageName != packageName)
-                    continue;
-                var bucket = pair.Value;
-                while (bucket.InactiveStack.Count > 0 && (maxRemoveCount <= 0 || destroyed < maxRemoveCount))
-                {
-                    var obj = bucket.InactiveStack.Pop();
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
-                    bucket.InactiveSet.Remove(obj);
-#endif
-                    if (obj != null)
-                    {
-                        DestroyPooledObject(obj);
-                        destroyed++;
-                    }
-                }
+                if (destroyed == limit) break;
+                if (!string.IsNullOrEmpty(packageName) && key.PackageName != packageName) continue;
+                if (_buckets.TryGetValue(key, out var bucket))
+                    destroyed += DrainBucket(bucket, limit - destroyed, ref failures, destroyObject);
             }
+            ThrowFailures(failures);
             return destroyed;
         }
 
@@ -12282,23 +12276,24 @@ namespace FRFrame
             return new List<GameObjectPoolPackageSnapshot>(map.Values);
         }
 
-        private int ClearBucketObjects(GameObjectPoolBucket bucket, ref List<Exception> failures)
+        private int DrainBucket(GameObjectPoolBucket bucket, int limit, ref List<Exception> failures, Action<GameObject> destroyObject = null)
         {
             int destroyed = 0;
             List<GameObject> remaining = null;
-            while (bucket.InactiveStack.Count > 0)
+            while (bucket.InactiveStack.Count > 0 && destroyed < limit)
             {
                 var obj = bucket.InactiveStack.Pop();
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                 bucket.InactiveSet.Remove(obj);
 #endif
                 if (!obj) continue;
-                if (DestroyPooledObject(obj, ref failures)) destroyed++;
+                if (DestroyPooledObject(obj, ref failures, destroyObject)) destroyed++;
                 else (remaining ??= new List<GameObject>()).Add(obj);
             }
             if (remaining != null)
-                foreach (var obj in remaining)
+                for (int i = remaining.Count - 1; i >= 0; i--)
                 {
+                    var obj = remaining[i];
                     bucket.InactiveStack.Push(obj);
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                     bucket.InactiveSet.Add(obj);
@@ -12331,7 +12326,7 @@ namespace FRFrame
             ThrowFailures(failures);
         }
 
-        private static bool DestroyPooledObject(GameObject obj, ref List<Exception> failures)
+        private static bool DestroyPooledObject(GameObject obj, ref List<Exception> failures, Action<GameObject> destroyObject = null)
         {
             if (!obj) return true;
             try
@@ -12343,18 +12338,21 @@ namespace FRFrame
                 }
             }
             catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
-            return TryDestroyObject(obj, ref failures);
+            return TryDestroyObject(obj, ref failures, destroyObject);
         }
 
-        private static bool TryDestroyObject(GameObject obj, ref List<Exception> failures)
+        private static bool TryDestroyObject(GameObject obj, ref List<Exception> failures, Action<GameObject> destroyObject = null)
         {
             if (!obj) return true;
             try { obj.SetActive(false); }
             catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
             try
             {
-                if (Application.isPlaying) Object.Destroy(obj);
+                if (destroyObject != null) destroyObject(obj);
+                else if (Application.isPlaying) Object.Destroy(obj);
                 else Object.DestroyImmediate(obj);
+                if (!Application.isPlaying && obj)
+                    throw new InvalidOperationException($"Unity did not destroy pooled object '{obj.name}'.");
                 return true;
             }
             catch (Exception error)
@@ -85287,6 +85285,7 @@ namespace FRFrame.Gameplay.Unity
             private AnimatorStateInfo _previous;
             private RuntimeAnimatorController _controller;
             private bool _enabled,_fireEvents,_rootMotion,_keepState,_started,_disposed;
+            private bool _controllerDetached;
             private GameplayAnimationSubjectLease _samplingLease;
             private float _last=-1;
             private PlayableGraph _graph;
@@ -85306,7 +85305,9 @@ namespace FRFrame.Gameplay.Unity
             {_animator=animator;_clip=clip;_hash=Animator.StringToHash(state??"");_layer=layer;_backend=backend;Loop=loop;_restore=restore;_events=clip.events;_blend=blend;
              PlaybackSource=backend==global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.AnimatorState
                 ? $"Animator · {controllerName} / {state} / {clip.name} / Layer {layer}" : "Playables · "+clip.name+" / 整个 Animator";}
-            public void Seek(float seconds)
+            public void Seek(float seconds) => SeekCore(seconds, null);
+
+            private void SeekCore(float seconds, Action beforeOutputBinding)
             {
                 if(_disposed)return;
                 if(!float.IsFinite(seconds)||seconds<0)throw new ArgumentOutOfRangeException(nameof(seconds));
@@ -85325,25 +85326,13 @@ namespace FRFrame.Gameplay.Unity
                     _started=true;
                     if(_backend==global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip)
                     {
-                        _parameters=ParameterValue.Capture(_animator);
-                        _layerWeights=new float[_animator.layerCount];for(int i=0;i<_layerWeights.Length;i++)_layerWeights[i]=_animator.GetLayerWeight(i);
-                        // A disabled Animator does not consume graph output. Pause its ordinary
-                        // controller by detaching that controller, retaining an enabled graph target.
-                        _controller=_animator.runtimeAnimatorController;_animator.runtimeAnimatorController=null;_animator.enabled=true;
-                        _graph=PlayableGraph.Create("FRFrame animation lease");_graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
-                        _playable=AnimationClipPlayable.Create(_graph,_clip);
-                        _playable.SetApplyFootIK(false);_playable.SetApplyPlayableIK(false);_playable.SetSpeed(0);
-                        var output=AnimationPlayableOutput.Create(_graph,"Animation",_animator);
-                        if(_blend>0&&_controller!=null)
+                        try { StartPlayables(beforeOutputBinding); }
+                        catch (Exception error)
                         {
-                            var previousController=AnimatorControllerPlayable.Create(_graph,_controller);previousController.SetSpeed(0);
-                            foreach(var parameter in _parameters)parameter.Apply(previousController);
-                            for(int i=0;i<_layerWeights.Length;i++)previousController.SetLayerWeight(i,_layerWeights[i]);
-                            if(_previous.fullPathHash!=0)previousController.Play(_previous.fullPathHash,_layer,_previous.normalizedTime);
-                            _mixer=AnimationMixerPlayable.Create(_graph,2,true);_graph.Connect(previousController,0,_mixer,0);_graph.Connect(_playable,0,_mixer,1);output.SetSourcePlayable(_mixer);
+                            try { Dispose(); }
+                            catch (Exception cleanup) { throw new AggregateException(error, cleanup); }
+                            throw;
                         }
-                        else output.SetSourcePlayable(_playable);
-                        _graph.Play();OwnedGraphs[_animator]=this;OwnedControllers[_animator]=_controller;
                     }
                 }
                 float sample=Loop?seconds%Duration:Math.Min(seconds,Duration);
@@ -85376,6 +85365,44 @@ namespace FRFrame.Gameplay.Unity
                     }
                 }
             }
+
+            private void StartPlayables(Action beforeOutputBinding)
+            {
+                _parameters = ParameterValue.Capture(_animator);
+                _layerWeights = new float[_animator.layerCount];
+                for (int i = 0; i < _layerWeights.Length; i++) _layerWeights[i] = _animator.GetLayerWeight(i);
+                // Track the detach immediately. Creation of the graph and its outputs can fail before registration.
+                _controller = _animator.runtimeAnimatorController;
+                _controllerDetached = true;
+                _animator.runtimeAnimatorController = null;
+                _animator.enabled = true;
+
+                _graph = PlayableGraph.Create("FRFrame animation lease");
+                _graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+                _playable = AnimationClipPlayable.Create(_graph, _clip);
+                _playable.SetApplyFootIK(false);
+                _playable.SetApplyPlayableIK(false);
+                _playable.SetSpeed(0);
+                var output = AnimationPlayableOutput.Create(_graph, "Animation", _animator);
+                beforeOutputBinding?.Invoke();
+                if (_blend > 0 && _controller != null)
+                {
+                    var previousController = AnimatorControllerPlayable.Create(_graph, _controller);
+                    previousController.SetSpeed(0);
+                    foreach (var parameter in _parameters) parameter.Apply(previousController);
+                    for (int i = 0; i < _layerWeights.Length; i++) previousController.SetLayerWeight(i, _layerWeights[i]);
+                    if (_previous.fullPathHash != 0) previousController.Play(_previous.fullPathHash, _layer, _previous.normalizedTime);
+                    _mixer = AnimationMixerPlayable.Create(_graph, 2, true);
+                    _graph.Connect(previousController, 0, _mixer, 0);
+                    _graph.Connect(_playable, 0, _mixer, 1);
+                    output.SetSourcePlayable(_mixer);
+                }
+                else output.SetSourcePlayable(_playable);
+                _graph.Play();
+                OwnedGraphs[_animator] = this;
+                OwnedControllers[_animator] = _controller;
+            }
+
             public void Dispose() => DisposeCore(() => IsInterrupted);
 
             private void DisposeCore(Func<bool> queryInterruption)
@@ -85401,7 +85428,7 @@ namespace FRFrame.Gameplay.Unity
                     }
                     finally
                     {
-                        if (ownsGraph)
+                        if (ownsGraph && OwnedGraphs.TryGetValue(_animator, out owner) && ReferenceEquals(owner, this))
                         {
                             OwnedGraphs.Remove(_animator);
                             OwnedControllers.Remove(_animator);
@@ -85409,9 +85436,9 @@ namespace FRFrame.Gameplay.Unity
                     }
                     if (_started && _animator)
                     {
-                        bool restore = interrupted == false && (!playables || ownsGraph);
-                        // A failed query still permits restoring the controller this graph detached, if no replacement is bound.
-                        if (interrupted == null && ownsGraph) Attempt(() => restore = _animator.runtimeAnimatorController == null);
+                        bool restore = !playables && interrupted == false;
+                        if (_controllerDetached && (!ownsGraph || interrupted != true))
+                            Attempt(() => restore = !OwnedGraphs.ContainsKey(_animator) && _animator.runtimeAnimatorController == null);
                         if (playables && restore)
                         {
                             Attempt(() => _animator.runtimeAnimatorController = _controller);
@@ -85433,6 +85460,7 @@ namespace FRFrame.Gameplay.Unity
                 }
                 finally
                 {
+                    _controllerDetached = false;
                     var lease = _samplingLease;
                     _samplingLease = null;
                     if (lease != null) Attempt(lease.Dispose);
@@ -126706,6 +126734,63 @@ namespace FRFrame.Gameplay.Tests.UnityIntegration
                     Assert.That(graphs[animator], Is.SameAs(replacement));
                     Assert.That(subject.transform.localScale.x, Is.GreaterThan(1.1f));
                 }
+                Assert.That((graphs.Count, controllers.Count, leases.Count), Is.EqualTo(baseline));
+            }
+            finally { UnityEngine.Object.DestroyImmediate(subject); }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void PlayablesOutputFailureRestoresControllerBeforeGraphRegistration(bool invalidateGraph)
+        {
+            var source = UnityEditor.AssetDatabase.LoadAssetAtPath<GameplayUnityAnimationAsset>(
+                "Assets/GameRes/GameplayValidation/FRFrameSkillLab/ValidationAssets/FRFrameSkillLab/AnimationPlayables.asset");
+            var subject = source.CreatePreviewSubject();
+            try
+            {
+                var animator = subject.GetComponentInChildren<Animator>();
+                var controller = animator.runtimeAnimatorController;
+                bool enabled = animator.enabled;
+                var definition = source.Build(new GameplayAuthoringBuildContext());
+                var context = new GameplayContext(new GameplaySourceId(1), new GameplayTargetData(default));
+                const System.Reflection.BindingFlags statics = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+                const System.Reflection.BindingFlags instance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                var graphs = (System.Collections.IDictionary)typeof(GameplayUnityAnimationData).GetField("OwnedGraphs", statics).GetValue(null);
+                var controllers = (System.Collections.IDictionary)typeof(GameplayUnityAnimationData).GetField("OwnedControllers", statics).GetValue(null);
+                var leases = (System.Collections.IDictionary)typeof(GameplayAnimationSubjectLease).GetField("States", statics).GetValue(null);
+                var baseline = (graphs.Count, controllers.Count, leases.Count);
+                using var player = definition.Create(subject, context);
+                var playerType = player.GetType();
+                var seek = playerType.GetMethod("SeekCore", instance);
+                var graphField = playerType.GetField("_graph", instance);
+                UnityEngine.Playables.PlayableGraph partialGraph = default;
+                var failure = new InvalidOperationException("injected Playables output binding failure");
+                Action beforeBinding = () =>
+                {
+                    Assert.That(animator.runtimeAnimatorController, Is.Null);
+                    Assert.That(graphs.Contains(animator) || controllers.Contains(animator), Is.False);
+                    Assert.That(leases.Contains(animator), Is.True);
+                    partialGraph = (UnityEngine.Playables.PlayableGraph)graphField.GetValue(player);
+                    Assert.That(partialGraph.GetOutputCount(), Is.EqualTo(1));
+                    if (invalidateGraph) partialGraph.Destroy();
+                    throw failure;
+                };
+                var error = Assert.Throws<System.Reflection.TargetInvocationException>(() => seek.Invoke(player, new object[] { 0f, beforeBinding }));
+                Assert.That(error.InnerException, Is.SameAs(failure));
+                Assert.That(partialGraph.IsValid(), Is.False);
+                Assert.That(animator.runtimeAnimatorController, Is.SameAs(controller));
+                Assert.That(animator.enabled, Is.EqualTo(enabled));
+                Assert.That((graphs.Count, controllers.Count, leases.Count), Is.EqualTo(baseline));
+
+                using (var replacement = definition.Create(subject, context))
+                {
+                    replacement.Seek(.5f);
+                    Assert.That(graphs[animator], Is.SameAs(replacement));
+                    Assert.That(subject.transform.localScale.x, Is.GreaterThan(1.1f));
+                    Assert.DoesNotThrow(player.Dispose);
+                    Assert.That(graphs[animator], Is.SameAs(replacement));
+                }
+                Assert.That(animator.runtimeAnimatorController, Is.SameAs(controller));
                 Assert.That((graphs.Count, controllers.Count, leases.Count), Is.EqualTo(baseline));
             }
             finally { UnityEngine.Object.DestroyImmediate(subject); }
