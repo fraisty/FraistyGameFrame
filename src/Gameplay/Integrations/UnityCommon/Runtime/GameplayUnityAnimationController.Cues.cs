@@ -26,6 +26,22 @@ namespace FRFrame.Gameplay.Unity
         public int ActiveCueCount=>_cues.Count;
         internal GameObjectPoolModule SpatialViewPool=>CuePool??(_ownedPool??(_ownedPool=new GameObjectPoolModule()));
 
+        private static void ReleasePresentationView(GameObjectPoolModule pool, ResourceKey key, string location, GameObject view)
+        {
+            try { pool.Release(key, location, view); }
+            catch
+            {
+                // A recycle handler can throw before the pool accepts the view.
+                if (view)
+                {
+                    view.SetActive(false);
+                    if (Application.isPlaying) UnityEngine.Object.Destroy(view);
+                    else UnityEngine.Object.DestroyImmediate(view);
+                }
+                throw;
+            }
+        }
+
         /// <summary>Primes the same direct-reference pool used by authored cues and spatial views.</summary>
         public void WarmPresentationPrefab(GameObject prefab)
         {
@@ -262,11 +278,37 @@ namespace FRFrame.Gameplay.Unity
             }
             public void Dispose()
             {
-                if(_disposed)return;_disposed=true;_owner._cues.Remove(this);if(_grant.IsValid)_owner.Actor.Abilities.ReleaseOwnedLifetime(_grant,this);
-                Audio.Stop();
+                if (_disposed) return;
+                _disposed = true;
+                _owner._cues.Remove(this);
+                if (_grant.IsValid) _owner.Actor.Abilities.ReleaseOwnedLifetime(_grant, this);
+                Action<float> restoreTint = null;
                 if (TintTarget != null && ReferenceEquals(TintTarget._activeTint, this))
-                { TintTarget._activeTint=null; PaintTint?.Invoke(_duration); }
-                if(View!=null){foreach(var particles in Particles??Array.Empty<ParticleSystem>())if(particles!=null)particles.Stop(false,ParticleSystemStopBehavior.StopEmittingAndClear);Pool.Release(Key,Location,View);View=null;}
+                {
+                    TintTarget._activeTint = null;
+                    restoreTint = PaintTint;
+                }
+                TintTarget = null;
+                PaintTint = null;
+                var view = View;
+                View = null;
+                try
+                {
+                    try { Audio.Stop(); }
+                    finally { restoreTint?.Invoke(_duration); }
+                }
+                finally
+                {
+                    if (view)
+                    {
+                        try
+                        {
+                            foreach (var particles in Particles ?? Array.Empty<ParticleSystem>())
+                                if (particles) particles.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                        }
+                        finally { ReleasePresentationView(Pool, Key, Location, view); }
+                    }
+                }
             }
         }
     }

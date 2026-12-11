@@ -196,22 +196,32 @@ namespace FRFrame.Gameplay.Unity
             public void Dispose()
             {
                 if(_disposed)return;_disposed=true;
-                bool interrupted=IsInterrupted;
-                if(_graph.IsValid())_graph.Destroy();
-                if(_backend==global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip){OwnedGraphs.Remove(_animator);OwnedControllers.Remove(_animator);}
-                if(!_started||_animator==null){_samplingLease?.Dispose();_samplingLease=null;return;}
-                if(_backend==global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip&&!interrupted)
+                bool playables = _backend == global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip;
+                try
                 {
-                    _animator.runtimeAnimatorController=_controller;
-                    if(_controller!=null)
+                    bool interrupted = IsInterrupted;
+                    try { if (_graph.IsValid()) _graph.Destroy(); }
+                    finally
                     {
-                        foreach(var parameter in _parameters)parameter.Apply(_animator);
-                        for(int i=0;i<_layerWeights.Length;i++)_animator.SetLayerWeight(i,_layerWeights[i]);
+                        if (playables) { OwnedGraphs.Remove(_animator); OwnedControllers.Remove(_animator); }
+                    }
+                    if (!_started || _animator == null) return;
+                    if (playables && !interrupted)
+                    {
+                        _animator.runtimeAnimatorController = _controller;
+                        if (_controller != null)
+                        {
+                            foreach (var parameter in _parameters) parameter.Apply(_animator);
+                            for (int i = 0; i < _layerWeights.Length; i++) _animator.SetLayerWeight(i, _layerWeights[i]);
+                        }
+                    }
+                    if (_restore && !interrupted && _previous.fullPathHash != 0 && _animator.runtimeAnimatorController != null)
+                    {
+                        _animator.Play(_previous.fullPathHash, _layer, _previous.normalizedTime);
+                        _animator.Update(0);
                     }
                 }
-                if(_restore&&!interrupted&&_previous.fullPathHash!=0&&_animator.runtimeAnimatorController!=null)
-                {_animator.Play(_previous.fullPathHash,_layer,_previous.normalizedTime);_animator.Update(0);}
-                _samplingLease?.Dispose();_samplingLease=null;
+                finally { _samplingLease?.Dispose(); _samplingLease = null; }
             }
             private readonly struct ParameterValue
             {

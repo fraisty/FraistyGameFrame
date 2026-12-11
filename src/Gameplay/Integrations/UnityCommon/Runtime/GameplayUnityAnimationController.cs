@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using FRFrame.Gameplay.Standard;
 using UnityEngine;
 
@@ -61,10 +62,15 @@ namespace FRFrame.Gameplay.Unity
             }
             catch (Exception error)
             {
-                player?.Dispose();
+                ReleaseFailedPose(player, error);
                 return RejectAnimation(pose, context, "HostPosePreflight: " + error.Message);
             }
-            _hostPose?.Dispose();
+            try { _hostPose?.Dispose(); }
+            catch (Exception error)
+            {
+                ReleaseFailedPose(player, error);
+                throw;
+            }
             var playback = new Playback(this, pose.Channel, int.MinValue, context, default, player, speed, writes)
                 { HostDefinition = pose };
             _hostPose = playback;
@@ -72,9 +78,15 @@ namespace FRFrame.Gameplay.Unity
             try { player.Seek(0); playback.Sampled = true; return true; }
             catch (Exception error)
             {
-                playback.Dispose();
+                ReleaseFailedPose(playback, error);
                 return RejectAnimation(pose, context, "HostPoseStart: " + error.Message);
             }
+        }
+
+        private static void ReleaseFailedPose(IDisposable resource, Exception original)
+        {
+            try { resource?.Dispose(); }
+            catch (Exception cleanup) { throw new AggregateException(original, cleanup); }
         }
         private bool RejectAnimation(GameplayAnimationDefinition definition,GameplayContext context,string reason)
         {
@@ -128,7 +140,7 @@ namespace FRFrame.Gameplay.Unity
             CutHitAnchorBindings();
             PhysicalPlayers.Add(playback);
             if(!Actor.Abilities.TryOwnLifetime(grant,playback)){playback.Dispose();return RejectAnimation(definition,context,"GrantLifetimeEnded");}
-            try {player.Seek(0);playback.Sampled=true;PromoteQueue(definition.Channel);return true;}catch{playback.Dispose();throw;}
+            try {player.Seek(0);playback.Sampled=true;PromoteQueue();return true;}catch{playback.Dispose();throw;}
         }
         public void Advance(float amount)
         {
@@ -148,22 +160,46 @@ namespace FRFrame.Gameplay.Unity
         }
         public void Dispose()
         {
-            if(_disposed)return;_disposed=true;
+            if (_disposed) return;
+            _disposed = true;
             _hitAnchors.Clear();
             Controllers.Remove(this);
-            Actor.CombatChanged-=OnFloatingCombat;
+            Actor.CombatChanged -= OnFloatingCombat;
+            if (ReferenceEquals(Actor.Presentation, this)) Actor.Presentation = null;
             _pendingCombatText.Clear();
-            foreach(var playback in new List<Playback>(_channels.Values))playback.Dispose();_channels.Clear();
-            DisposeQueues();
-            try { _hostPose?.Dispose(); }
-            finally
+
+            List<Exception> failures = null;
+            void Attempt(Action release)
             {
-                _activeTint?.Dispose();
-                foreach(var cue in _cues.ToArray())cue.Dispose();
-                foreach(var text in _floating.ToArray())text.Dispose();
-                DisposeEffectPresentation();
-                _ownedPool?.ClearAll();_ownedAudio?.Destroy();
+                try { release(); }
+                catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
             }
+
+            var playbacks = new List<Playback>(_channels.Values);
+            foreach (var playback in playbacks) Attempt(playback.Dispose);
+            _channels.Clear();
+            DisposeQueues(Attempt);
+            if (_hostPose != null) Attempt(_hostPose.Dispose);
+            _hostPose = null;
+            if (_activeTint != null) Attempt(_activeTint.Dispose);
+            _activeTint = null;
+            foreach (var cue in _cues.ToArray()) Attempt(cue.Dispose);
+            _cues.Clear();
+            foreach (var text in _floating.ToArray()) Attempt(text.Dispose);
+            _floating.Clear();
+            DisposeEffectPresentation(Attempt);
+            if (_ownedPool != null) Attempt(() => _ownedPool.ClearAll());
+            _ownedPool = null;
+            if (_ownedAudio != null) Attempt(_ownedAudio.Destroy);
+            _ownedAudio = null;
+            AnimationEvent = null;
+            AnimationRejected = null;
+            AnimationQueueFailed = null;
+            // Other controllers can now claim the released native tracks.
+            if (playbacks.Count != 0) Attempt(PromoteQueue);
+
+            if (failures?.Count == 1) ExceptionDispatchInfo.Capture(failures[0]).Throw();
+            if (failures != null) throw new AggregateException(failures);
         }
         private sealed class Playback:IDisposable
         {
@@ -206,18 +242,19 @@ namespace FRFrame.Gameplay.Unity
             }
             public void Dispose()
             {
-                if(_disposed)return;_disposed=true;_player.AnimationEvent-=OnEvent;
+                if (_disposed) return;
+                _disposed = true;
                 _owner.CutHitAnchorBindings();
                 if(_owner._channels.TryGetValue(_channel,out var current)&&ReferenceEquals(current,this))_owner._channels.Remove(_channel);
                 PhysicalPlayers.Remove(this);
                 if (HostDefinition != null)
                 {
                     if (ReferenceEquals(_owner._hostPose, this)) _owner._hostPose = null;
-                    _player.Dispose();
-                    return;
                 }
-                _owner.Actor.Abilities.ReleaseOwnedLifetime(_grant,this);_player.Dispose();
-                _owner.PromoteQueue(_channel);
+                else _owner.Actor.Abilities.ReleaseOwnedLifetime(_grant, this);
+                try { _player.AnimationEvent -= OnEvent; }
+                finally { _player.Dispose(); }
+                if (HostDefinition == null && !_owner._disposed) _owner.PromoteQueue();
             }
         }
         public event Action<GameplayContext,string> AnimationEvent;

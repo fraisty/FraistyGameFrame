@@ -96,12 +96,17 @@ namespace FRFrame.Gameplay.Unity
             return lease;
         }
 
-        private void DisposeEffectPresentation()
+        private void DisposeEffectPresentation(System.Action<System.Action> attempt)
         {
             Actor.Effects.PresentationChanged -= ObserveEffectState;
             Actor.Effects.Removed -= ObserveEffectRemoval;
-            ReleaseEffectStatusViews();
+            var views = new List<EffectViewLease>(_effectViews.Values);
+            _effectViews.Clear();
+            _effectBadges.Clear();
+            _effectChanges.Clear();
+            _statusVisible = false;
             _committedEffectCues.Clear();
+            foreach (var lease in views) attempt(lease.Release);
         }
 
         private void ReleaseStatusViews()
@@ -149,7 +154,7 @@ namespace FRFrame.Gameplay.Unity
 
             internal void Release()
             {
-                if (View != null) _pool.Release(_key, _name, View.gameObject);
+                if (View != null) ReleasePresentationView(_pool, _key, _name, View.gameObject);
             }
         }
     }

@@ -85312,22 +85312,32 @@ namespace FRFrame.Gameplay.Unity
             public void Dispose()
             {
                 if(_disposed)return;_disposed=true;
-                bool interrupted=IsInterrupted;
-                if(_graph.IsValid())_graph.Destroy();
-                if(_backend==global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip){OwnedGraphs.Remove(_animator);OwnedControllers.Remove(_animator);}
-                if(!_started||_animator==null){_samplingLease?.Dispose();_samplingLease=null;return;}
-                if(_backend==global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip&&!interrupted)
+                bool playables = _backend == global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip;
+                try
                 {
-                    _animator.runtimeAnimatorController=_controller;
-                    if(_controller!=null)
+                    bool interrupted = IsInterrupted;
+                    try { if (_graph.IsValid()) _graph.Destroy(); }
+                    finally
                     {
-                        foreach(var parameter in _parameters)parameter.Apply(_animator);
-                        for(int i=0;i<_layerWeights.Length;i++)_animator.SetLayerWeight(i,_layerWeights[i]);
+                        if (playables) { OwnedGraphs.Remove(_animator); OwnedControllers.Remove(_animator); }
+                    }
+                    if (!_started || _animator == null) return;
+                    if (playables && !interrupted)
+                    {
+                        _animator.runtimeAnimatorController = _controller;
+                        if (_controller != null)
+                        {
+                            foreach (var parameter in _parameters) parameter.Apply(_animator);
+                            for (int i = 0; i < _layerWeights.Length; i++) _animator.SetLayerWeight(i, _layerWeights[i]);
+                        }
+                    }
+                    if (_restore && !interrupted && _previous.fullPathHash != 0 && _animator.runtimeAnimatorController != null)
+                    {
+                        _animator.Play(_previous.fullPathHash, _layer, _previous.normalizedTime);
+                        _animator.Update(0);
                     }
                 }
-                if(_restore&&!interrupted&&_previous.fullPathHash!=0&&_animator.runtimeAnimatorController!=null)
-                {_animator.Play(_previous.fullPathHash,_layer,_previous.normalizedTime);_animator.Update(0);}
-                _samplingLease?.Dispose();_samplingLease=null;
+                finally { _samplingLease?.Dispose(); _samplingLease = null; }
             }
             private readonly struct ParameterValue
             {
@@ -86503,6 +86513,7 @@ namespace FRFrame.Gameplay.Unity
 ````csharp
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using FRFrame.Gameplay.Standard;
 using UnityEngine;
 
@@ -86564,10 +86575,15 @@ namespace FRFrame.Gameplay.Unity
             }
             catch (Exception error)
             {
-                player?.Dispose();
+                ReleaseFailedPose(player, error);
                 return RejectAnimation(pose, context, "HostPosePreflight: " + error.Message);
             }
-            _hostPose?.Dispose();
+            try { _hostPose?.Dispose(); }
+            catch (Exception error)
+            {
+                ReleaseFailedPose(player, error);
+                throw;
+            }
             var playback = new Playback(this, pose.Channel, int.MinValue, context, default, player, speed, writes)
                 { HostDefinition = pose };
             _hostPose = playback;
@@ -86575,9 +86591,15 @@ namespace FRFrame.Gameplay.Unity
             try { player.Seek(0); playback.Sampled = true; return true; }
             catch (Exception error)
             {
-                playback.Dispose();
+                ReleaseFailedPose(playback, error);
                 return RejectAnimation(pose, context, "HostPoseStart: " + error.Message);
             }
+        }
+
+        private static void ReleaseFailedPose(IDisposable resource, Exception original)
+        {
+            try { resource?.Dispose(); }
+            catch (Exception cleanup) { throw new AggregateException(original, cleanup); }
         }
         private bool RejectAnimation(GameplayAnimationDefinition definition,GameplayContext context,string reason)
         {
@@ -86631,7 +86653,7 @@ namespace FRFrame.Gameplay.Unity
             CutHitAnchorBindings();
             PhysicalPlayers.Add(playback);
             if(!Actor.Abilities.TryOwnLifetime(grant,playback)){playback.Dispose();return RejectAnimation(definition,context,"GrantLifetimeEnded");}
-            try {player.Seek(0);playback.Sampled=true;PromoteQueue(definition.Channel);return true;}catch{playback.Dispose();throw;}
+            try {player.Seek(0);playback.Sampled=true;PromoteQueue();return true;}catch{playback.Dispose();throw;}
         }
         public void Advance(float amount)
         {
@@ -86651,22 +86673,46 @@ namespace FRFrame.Gameplay.Unity
         }
         public void Dispose()
         {
-            if(_disposed)return;_disposed=true;
+            if (_disposed) return;
+            _disposed = true;
             _hitAnchors.Clear();
             Controllers.Remove(this);
-            Actor.CombatChanged-=OnFloatingCombat;
+            Actor.CombatChanged -= OnFloatingCombat;
+            if (ReferenceEquals(Actor.Presentation, this)) Actor.Presentation = null;
             _pendingCombatText.Clear();
-            foreach(var playback in new List<Playback>(_channels.Values))playback.Dispose();_channels.Clear();
-            DisposeQueues();
-            try { _hostPose?.Dispose(); }
-            finally
+
+            List<Exception> failures = null;
+            void Attempt(Action release)
             {
-                _activeTint?.Dispose();
-                foreach(var cue in _cues.ToArray())cue.Dispose();
-                foreach(var text in _floating.ToArray())text.Dispose();
-                DisposeEffectPresentation();
-                _ownedPool?.ClearAll();_ownedAudio?.Destroy();
+                try { release(); }
+                catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
             }
+
+            var playbacks = new List<Playback>(_channels.Values);
+            foreach (var playback in playbacks) Attempt(playback.Dispose);
+            _channels.Clear();
+            DisposeQueues(Attempt);
+            if (_hostPose != null) Attempt(_hostPose.Dispose);
+            _hostPose = null;
+            if (_activeTint != null) Attempt(_activeTint.Dispose);
+            _activeTint = null;
+            foreach (var cue in _cues.ToArray()) Attempt(cue.Dispose);
+            _cues.Clear();
+            foreach (var text in _floating.ToArray()) Attempt(text.Dispose);
+            _floating.Clear();
+            DisposeEffectPresentation(Attempt);
+            if (_ownedPool != null) Attempt(() => _ownedPool.ClearAll());
+            _ownedPool = null;
+            if (_ownedAudio != null) Attempt(_ownedAudio.Destroy);
+            _ownedAudio = null;
+            AnimationEvent = null;
+            AnimationRejected = null;
+            AnimationQueueFailed = null;
+            // Other controllers can now claim the released native tracks.
+            if (playbacks.Count != 0) Attempt(PromoteQueue);
+
+            if (failures?.Count == 1) ExceptionDispatchInfo.Capture(failures[0]).Throw();
+            if (failures != null) throw new AggregateException(failures);
         }
         private sealed class Playback:IDisposable
         {
@@ -86709,18 +86755,19 @@ namespace FRFrame.Gameplay.Unity
             }
             public void Dispose()
             {
-                if(_disposed)return;_disposed=true;_player.AnimationEvent-=OnEvent;
+                if (_disposed) return;
+                _disposed = true;
                 _owner.CutHitAnchorBindings();
                 if(_owner._channels.TryGetValue(_channel,out var current)&&ReferenceEquals(current,this))_owner._channels.Remove(_channel);
                 PhysicalPlayers.Remove(this);
                 if (HostDefinition != null)
                 {
                     if (ReferenceEquals(_owner._hostPose, this)) _owner._hostPose = null;
-                    _player.Dispose();
-                    return;
                 }
-                _owner.Actor.Abilities.ReleaseOwnedLifetime(_grant,this);_player.Dispose();
-                _owner.PromoteQueue(_channel);
+                else _owner.Actor.Abilities.ReleaseOwnedLifetime(_grant, this);
+                try { _player.AnimationEvent -= OnEvent; }
+                finally { _player.Dispose(); }
+                if (HostDefinition == null && !_owner._disposed) _owner.PromoteQueue();
             }
         }
         public event Action<GameplayContext,string> AnimationEvent;
@@ -86767,6 +86814,22 @@ namespace FRFrame.Gameplay.Unity
         private bool IsCueMirrored => ResolveCueMirror?.Invoke() ?? Subject.transform.localScale.x < 0;
         public int ActiveCueCount=>_cues.Count;
         internal GameObjectPoolModule SpatialViewPool=>CuePool??(_ownedPool??(_ownedPool=new GameObjectPoolModule()));
+
+        private static void ReleasePresentationView(GameObjectPoolModule pool, ResourceKey key, string location, GameObject view)
+        {
+            try { pool.Release(key, location, view); }
+            catch
+            {
+                // A recycle handler can throw before the pool accepts the view.
+                if (view)
+                {
+                    view.SetActive(false);
+                    if (Application.isPlaying) UnityEngine.Object.Destroy(view);
+                    else UnityEngine.Object.DestroyImmediate(view);
+                }
+                throw;
+            }
+        }
 
         /// <summary>Primes the same direct-reference pool used by authored cues and spatial views.</summary>
         public void WarmPresentationPrefab(GameObject prefab)
@@ -87004,11 +87067,37 @@ namespace FRFrame.Gameplay.Unity
             }
             public void Dispose()
             {
-                if(_disposed)return;_disposed=true;_owner._cues.Remove(this);if(_grant.IsValid)_owner.Actor.Abilities.ReleaseOwnedLifetime(_grant,this);
-                Audio.Stop();
+                if (_disposed) return;
+                _disposed = true;
+                _owner._cues.Remove(this);
+                if (_grant.IsValid) _owner.Actor.Abilities.ReleaseOwnedLifetime(_grant, this);
+                Action<float> restoreTint = null;
                 if (TintTarget != null && ReferenceEquals(TintTarget._activeTint, this))
-                { TintTarget._activeTint=null; PaintTint?.Invoke(_duration); }
-                if(View!=null){foreach(var particles in Particles??Array.Empty<ParticleSystem>())if(particles!=null)particles.Stop(false,ParticleSystemStopBehavior.StopEmittingAndClear);Pool.Release(Key,Location,View);View=null;}
+                {
+                    TintTarget._activeTint = null;
+                    restoreTint = PaintTint;
+                }
+                TintTarget = null;
+                PaintTint = null;
+                var view = View;
+                View = null;
+                try
+                {
+                    try { Audio.Stop(); }
+                    finally { restoreTint?.Invoke(_duration); }
+                }
+                finally
+                {
+                    if (view)
+                    {
+                        try
+                        {
+                            foreach (var particles in Particles ?? Array.Empty<ParticleSystem>())
+                                if (particles) particles.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                        }
+                        finally { ReleasePresentationView(Pool, Key, Location, view); }
+                    }
+                }
             }
         }
     }
@@ -87115,12 +87204,17 @@ namespace FRFrame.Gameplay.Unity
             return lease;
         }
 
-        private void DisposeEffectPresentation()
+        private void DisposeEffectPresentation(System.Action<System.Action> attempt)
         {
             Actor.Effects.PresentationChanged -= ObserveEffectState;
             Actor.Effects.Removed -= ObserveEffectRemoval;
-            ReleaseEffectStatusViews();
+            var views = new List<EffectViewLease>(_effectViews.Values);
+            _effectViews.Clear();
+            _effectBadges.Clear();
+            _effectChanges.Clear();
+            _statusVisible = false;
             _committedEffectCues.Clear();
+            foreach (var lease in views) attempt(lease.Release);
         }
 
         private void ReleaseStatusViews()
@@ -87168,7 +87262,7 @@ namespace FRFrame.Gameplay.Unity
 
             internal void Release()
             {
-                if (View != null) _pool.Release(_key, _name, View.gameObject);
+                if (View != null) ReleasePresentationView(_pool, _key, _name, View.gameObject);
             }
         }
     }
@@ -87310,7 +87404,7 @@ namespace FRFrame.Gameplay.Unity
                 if(_age>=_definition.Duration)Dispose();
             }
             public void Dispose()
-            {if(_disposed)return;_disposed=true;_owner._floating.Remove(this);if(_view!=null)_pool.Release(_key,_definition.Prefab.name,_view);}
+            {if(_disposed)return;_disposed=true;_owner._floating.Remove(this);if(_view!=null)ReleasePresentationView(_pool,_key,_definition.Prefab.name,_view);}
         }
     }
 }
@@ -87359,7 +87453,7 @@ namespace FRFrame.Gameplay.Unity
             if(queue.Count>=32)return RejectAnimation(definition,context,"QueueFull (32)");
             if(definition.CaptureVariantRoll)context=GameplayAnimationVariantSelector.Capture(context,AnimationRandom);
             var request=new QueuedPlayback(this,definition,context,grant,++_queueOrder);queue.Add(request);
-            if(!Actor.Abilities.TryOwnLifetime(grant,request)){request.Dispose();return RejectAnimation(definition,context,"GrantLifetimeEnded");}PromoteQueue(definition.Channel);return true;
+            if(!Actor.Abilities.TryOwnLifetime(grant,request)){request.Dispose();return RejectAnimation(definition,context,"GrantLifetimeEnded");}PromoteQueue();return true;
         }
         private static bool EarlierQueuedConflict(GameplayAnimationWriteTarget[] writes,long order)
         {
@@ -87370,7 +87464,7 @@ namespace FRFrame.Gameplay.Unity
                 }
             return false;
         }
-        private void PromoteQueue(string channel)
+        private void PromoteQueue()
         {
             if(ReplacingPhysicalPlayers>0||_promotingQueues)return;
             _promotingQueues=true;
@@ -87401,10 +87495,16 @@ namespace FRFrame.Gameplay.Unity
             }
             finally{_promotingQueues=false;}
         }
-        private void DisposeQueues()
+        private void DisposeQueues(Action<Action> attempt = null)
         {
-            var requests=new List<QueuedPlayback>();foreach(var queue in _queues.Values)requests.AddRange(queue);
-            foreach(var request in requests)request.Dispose();_queues.Clear();
+            var requests = new List<QueuedPlayback>();
+            foreach (var queue in _queues.Values) requests.AddRange(queue);
+            foreach (var request in requests)
+            {
+                if (attempt == null) request.Dispose();
+                else attempt(request.Dispose);
+            }
+            _queues.Clear();
         }
         private sealed class QueuedPlayback:IDisposable
         {

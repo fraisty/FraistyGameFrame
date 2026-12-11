@@ -39,7 +39,7 @@ namespace FRFrame.Gameplay.Unity
             if(queue.Count>=32)return RejectAnimation(definition,context,"QueueFull (32)");
             if(definition.CaptureVariantRoll)context=GameplayAnimationVariantSelector.Capture(context,AnimationRandom);
             var request=new QueuedPlayback(this,definition,context,grant,++_queueOrder);queue.Add(request);
-            if(!Actor.Abilities.TryOwnLifetime(grant,request)){request.Dispose();return RejectAnimation(definition,context,"GrantLifetimeEnded");}PromoteQueue(definition.Channel);return true;
+            if(!Actor.Abilities.TryOwnLifetime(grant,request)){request.Dispose();return RejectAnimation(definition,context,"GrantLifetimeEnded");}PromoteQueue();return true;
         }
         private static bool EarlierQueuedConflict(GameplayAnimationWriteTarget[] writes,long order)
         {
@@ -50,7 +50,7 @@ namespace FRFrame.Gameplay.Unity
                 }
             return false;
         }
-        private void PromoteQueue(string channel)
+        private void PromoteQueue()
         {
             if(ReplacingPhysicalPlayers>0||_promotingQueues)return;
             _promotingQueues=true;
@@ -81,10 +81,16 @@ namespace FRFrame.Gameplay.Unity
             }
             finally{_promotingQueues=false;}
         }
-        private void DisposeQueues()
+        private void DisposeQueues(Action<Action> attempt = null)
         {
-            var requests=new List<QueuedPlayback>();foreach(var queue in _queues.Values)requests.AddRange(queue);
-            foreach(var request in requests)request.Dispose();_queues.Clear();
+            var requests = new List<QueuedPlayback>();
+            foreach (var queue in _queues.Values) requests.AddRange(queue);
+            foreach (var request in requests)
+            {
+                if (attempt == null) request.Dispose();
+                else attempt(request.Dispose);
+            }
+            _queues.Clear();
         }
         private sealed class QueuedPlayback:IDisposable
         {
