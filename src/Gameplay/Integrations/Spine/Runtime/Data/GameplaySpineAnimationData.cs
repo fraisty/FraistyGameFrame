@@ -29,17 +29,36 @@ namespace FRFrame.Gameplay.Spine
         public override UnityEngine.Object SubjectResource=>Skeleton;
         public override GameObject CreatePreviewSubject()
         {
-            if(Skeleton==null)throw new InvalidOperationException("Spine skeleton is required.");
-            var component=SkeletonAnimation.NewSkeletonAnimationGameObject(Skeleton,true);
-            component.gameObject.AddComponent<GameplaySpineVisualColor>();
-            component.enabled=false;
-            if(!string.IsNullOrWhiteSpace(PreviewInitialAnimation))component.AnimationState.SetAnimation(TrackIndex,PreviewInitialAnimation,true);
-            var skin=BuildSkin(Skeleton,SkinNames??Array.Empty<string>());
-            if(skin!=null){component.Skeleton.SetSkin(skin);component.Skeleton.SetSlotsToSetupPose();}
-            var renderer=component.GetComponent<Renderer>();
-            if(Material!=null&&renderer!=null&&renderer.sharedMaterial!=null)component.CustomMaterialOverride[renderer.sharedMaterial]=Material;
-            component.Update(0);component.LateUpdate();
-            return component.gameObject;
+            if (Skeleton == null) throw new InvalidOperationException("Spine skeleton is required.");
+            // Keep ownership even if the SDK throws before returning its component.
+            var subject = new GameObject("New Spine GameObject");
+            try
+            {
+                var component = SkeletonAnimation.AddToGameObject(subject, Skeleton, true);
+                if (!component.valid) throw new InvalidOperationException("Spine skeleton could not be initialized: " + Skeleton.name);
+                subject.AddComponent<GameplaySpineVisualColor>();
+                component.enabled = false;
+                if (!string.IsNullOrWhiteSpace(PreviewInitialAnimation))
+                {
+                    if (TrackIndex < 0) throw new InvalidOperationException("Spine preview TrackIndex must be nonnegative.");
+                    component.AnimationState.SetAnimation(TrackIndex, PreviewInitialAnimation, true);
+                }
+                var skin = BuildSkin(Skeleton, SkinNames ?? Array.Empty<string>());
+                if (skin != null) { component.Skeleton.SetSkin(skin); component.Skeleton.SetSlotsToSetupPose(); }
+                var renderer = component.GetComponent<Renderer>();
+                if (Material != null && renderer != null && renderer.sharedMaterial != null)
+                    component.CustomMaterialOverride[renderer.sharedMaterial] = Material;
+                component.Update(0);
+                component.LateUpdate();
+                return subject;
+            }
+            catch
+            {
+                subject.SetActive(false);
+                if (Application.isPlaying) UnityEngine.Object.Destroy(subject);
+                else UnityEngine.Object.DestroyImmediate(subject);
+                throw;
+            }
         }
         private static global::Spine.Skin BuildSkin(SkeletonDataAsset skeleton,string[] skins)
         {
