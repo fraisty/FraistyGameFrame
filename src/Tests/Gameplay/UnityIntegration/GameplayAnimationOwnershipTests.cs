@@ -327,6 +327,61 @@ namespace FRFrame.Gameplay.Tests.UnityIntegration
             }
             finally{player?.Dispose();UnityEngine.Object.DestroyImmediate(subject);}
         }
+
+        [Test]
+        public void PlayablesDisposalReleasesGraphOwnershipAndSamplingAfterQueryFailure()
+        {
+            var source = UnityEditor.AssetDatabase.LoadAssetAtPath<GameplayUnityAnimationAsset>(
+                "Assets/GameRes/GameplayValidation/FRFrameSkillLab/ValidationAssets/FRFrameSkillLab/AnimationPlayables.asset");
+            var subject = source.CreatePreviewSubject();
+            try
+            {
+                var animator = subject.GetComponentInChildren<Animator>();
+                var controller = animator.runtimeAnimatorController;
+                var context = new GameplayContext(new GameplaySourceId(1), new GameplayTargetData(default));
+                var definition = source.Build(new GameplayAuthoringBuildContext());
+                const System.Reflection.BindingFlags fields = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+                var graphs = (System.Collections.IDictionary)typeof(GameplayUnityAnimationData).GetField("OwnedGraphs", fields).GetValue(null);
+                var controllers = (System.Collections.IDictionary)typeof(GameplayUnityAnimationData).GetField("OwnedControllers", fields).GetValue(null);
+                var leases = (System.Collections.IDictionary)typeof(GameplayAnimationSubjectLease).GetField("States", fields).GetValue(null);
+                var baseline = (graphs.Count, controllers.Count, leases.Count);
+                using var player = definition.Create(subject, context);
+                player.Seek(.25f);
+                definition.Create(subject, context).Dispose();
+                Assert.That(graphs[animator], Is.SameAs(player), "An unsampled playback must leave the active graph registered.");
+                Assert.That(controllers[animator], Is.SameAs(controller));
+
+                const System.Reflection.BindingFlags instance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                var leaseState = leases[animator];
+                var restoreField = leaseState.GetType().GetField("Restore", instance);
+                var originalRestore = (Action)restoreField.GetValue(leaseState);
+                restoreField.SetValue(leaseState, new Action(() =>
+                {
+                    originalRestore();
+                    throw new InvalidOperationException("injected lease restore failure");
+                }));
+                var dispose = player.GetType().GetMethod("DisposeCore", instance);
+                var queryFailure = new InvalidOperationException("injected interruption query failure");
+                Func<bool> query = () => throw queryFailure;
+                var error = Assert.Throws<System.Reflection.TargetInvocationException>(() => dispose.Invoke(player, new object[] { query }));
+                var failures = (AggregateException)error.InnerException;
+                Assert.That(failures.InnerExceptions[0], Is.SameAs(queryFailure));
+                Assert.That(failures.InnerExceptions[1].Message, Is.EqualTo("injected lease restore failure"));
+                Assert.That((graphs.Count, controllers.Count, leases.Count), Is.EqualTo(baseline));
+                Assert.That(animator.runtimeAnimatorController, Is.SameAs(controller));
+                Assert.DoesNotThrow(player.Dispose);
+
+                using (var replacement = definition.Create(subject, context))
+                {
+                    replacement.Seek(.5f);
+                    Assert.That(graphs[animator], Is.SameAs(replacement));
+                    Assert.That(subject.transform.localScale.x, Is.GreaterThan(1.1f));
+                }
+                Assert.That((graphs.Count, controllers.Count, leases.Count), Is.EqualTo(baseline));
+            }
+            finally { UnityEngine.Object.DestroyImmediate(subject); }
+        }
+
         /// <summary>Guards priority rejection before allocation, replay cleanup, absolute loop event
         /// time and exactly-once cancellation. Visual clip correctness is verified in the permanent Lab.</summary>
         [Test]

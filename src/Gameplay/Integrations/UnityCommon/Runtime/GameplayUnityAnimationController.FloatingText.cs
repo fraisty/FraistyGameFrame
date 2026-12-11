@@ -131,7 +131,7 @@ namespace FRFrame.Gameplay.Unity
                 if(_age>=_definition.Duration)Dispose();
             }
             public void Dispose()
-            {if(_disposed)return;_disposed=true;_owner._floating.Remove(this);if(_view!=null)ReleasePresentationView(_pool,_key,_definition.Prefab.name,_view);}
+            {if(_disposed)return;_disposed=true;_owner._floating.Remove(this);if(_view!=null)_pool.Release(_key,_definition.Prefab.name,_view);}
         }
     }
 }

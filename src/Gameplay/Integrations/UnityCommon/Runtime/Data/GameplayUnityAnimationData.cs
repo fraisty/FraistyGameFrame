@@ -1,6 +1,7 @@
 using FRFrame.Gameplay.Authoring.Graph;
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using FRFrame.Gameplay.Authoring;
 using UnityEngine;
 using UnityEngine.Animations;
@@ -13,7 +14,7 @@ namespace FRFrame.Gameplay.Unity
     [System.Serializable, UnityEngine.Scripting.Preserve]
     public sealed class GameplayUnityAnimationData:GameplayAnimationData
     {
-        private static readonly HashSet<Animator> OwnedGraphs=new HashSet<Animator>();
+        private static readonly Dictionary<Animator,Player> OwnedGraphs=new Dictionary<Animator,Player>();
         private static readonly Dictionary<Animator,RuntimeAnimatorController> OwnedControllers=new Dictionary<Animator,RuntimeAnimatorController>();
         // Unity includes the Animator's ordinary controller graph in hasBoundPlayables.
         // Reject a custom clip/mixer graph, while allowing the existing controller to resume after disposal.
@@ -78,7 +79,7 @@ namespace FRFrame.Gameplay.Unity
                         throw new InvalidOperationException("Authored clip is not part of the subject controller.");
                     controllerName = controller.name;
                 }
-                else if(HasCustomGraph(animator)&&!OwnedGraphs.Contains(animator))throw new InvalidOperationException("Subject already has an external Playables graph.");
+                else if(HasCustomGraph(animator)&&!OwnedGraphs.ContainsKey(animator))throw new InvalidOperationException("Subject already has an external Playables graph.");
                 return new Player(animator,selectedClip,selectedState,layer,backend,loop,restore,blend,controllerName);
             },weighted&&variants.Length>0,writes:subject=>new[]{new GameplayAnimationWriteTarget(subject.GetComponentInChildren<Animator>(true),"Animator",backend==global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip?-1:layer)});
         }
@@ -160,7 +161,7 @@ namespace FRFrame.Gameplay.Unity
                             _mixer=AnimationMixerPlayable.Create(_graph,2,true);_graph.Connect(previousController,0,_mixer,0);_graph.Connect(_playable,0,_mixer,1);output.SetSourcePlayable(_mixer);
                         }
                         else output.SetSourcePlayable(_playable);
-                        _graph.Play();OwnedGraphs.Add(_animator);OwnedControllers[_animator]=_controller;
+                        _graph.Play();OwnedGraphs[_animator]=this;OwnedControllers[_animator]=_controller;
                     }
                 }
                 float sample=Loop?seconds%Duration:Math.Min(seconds,Duration);
@@ -193,35 +194,69 @@ namespace FRFrame.Gameplay.Unity
                     }
                 }
             }
-            public void Dispose()
+            public void Dispose() => DisposeCore(() => IsInterrupted);
+
+            private void DisposeCore(Func<bool> queryInterruption)
             {
-                if(_disposed)return;_disposed=true;
+                if (_disposed) return;
+                _disposed = true;
+                List<Exception> failures = null;
+                void Attempt(Action release)
+                {
+                    try { release(); }
+                    catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
+                }
+
                 bool playables = _backend == global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip;
+                bool ownsGraph = playables && OwnedGraphs.TryGetValue(_animator, out var owner) && ReferenceEquals(owner, this);
                 try
                 {
-                    bool interrupted = IsInterrupted;
-                    try { if (_graph.IsValid()) _graph.Destroy(); }
+                    bool? interrupted = null;
+                    try
+                    {
+                        Attempt(() => interrupted = queryInterruption());
+                        Attempt(() => { if (_graph.IsValid()) _graph.Destroy(); });
+                    }
                     finally
                     {
-                        if (playables) { OwnedGraphs.Remove(_animator); OwnedControllers.Remove(_animator); }
-                    }
-                    if (!_started || _animator == null) return;
-                    if (playables && !interrupted)
-                    {
-                        _animator.runtimeAnimatorController = _controller;
-                        if (_controller != null)
+                        if (ownsGraph)
                         {
-                            foreach (var parameter in _parameters) parameter.Apply(_animator);
-                            for (int i = 0; i < _layerWeights.Length; i++) _animator.SetLayerWeight(i, _layerWeights[i]);
+                            OwnedGraphs.Remove(_animator);
+                            OwnedControllers.Remove(_animator);
                         }
                     }
-                    if (_restore && !interrupted && _previous.fullPathHash != 0 && _animator.runtimeAnimatorController != null)
+                    if (_started && _animator)
                     {
-                        _animator.Play(_previous.fullPathHash, _layer, _previous.normalizedTime);
-                        _animator.Update(0);
+                        bool restore = interrupted == false && (!playables || ownsGraph);
+                        // A failed query still permits restoring the controller this graph detached, if no replacement is bound.
+                        if (interrupted == null && ownsGraph) Attempt(() => restore = _animator.runtimeAnimatorController == null);
+                        if (playables && restore)
+                        {
+                            Attempt(() => _animator.runtimeAnimatorController = _controller);
+                            if (_controller != null)
+                                Attempt(() =>
+                                {
+                                    foreach (var parameter in _parameters) parameter.Apply(_animator);
+                                    for (int i = 0; i < _layerWeights.Length; i++) _animator.SetLayerWeight(i, _layerWeights[i]);
+                                });
+                        }
+                        if (_restore && restore && _previous.fullPathHash != 0)
+                            Attempt(() =>
+                            {
+                                if (_animator.runtimeAnimatorController == null) return;
+                                _animator.Play(_previous.fullPathHash, _layer, _previous.normalizedTime);
+                                _animator.Update(0);
+                            });
                     }
                 }
-                finally { _samplingLease?.Dispose(); _samplingLease = null; }
+                finally
+                {
+                    var lease = _samplingLease;
+                    _samplingLease = null;
+                    if (lease != null) Attempt(lease.Dispose);
+                }
+                if (failures?.Count == 1) ExceptionDispatchInfo.Capture(failures[0]).Throw();
+                if (failures != null) throw new AggregateException(failures);
             }
             private readonly struct ParameterValue
             {

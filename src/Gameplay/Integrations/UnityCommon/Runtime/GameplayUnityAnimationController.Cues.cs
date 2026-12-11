@@ -26,22 +26,6 @@ namespace FRFrame.Gameplay.Unity
         public int ActiveCueCount=>_cues.Count;
         internal GameObjectPoolModule SpatialViewPool=>CuePool??(_ownedPool??(_ownedPool=new GameObjectPoolModule()));
 
-        private static void ReleasePresentationView(GameObjectPoolModule pool, ResourceKey key, string location, GameObject view)
-        {
-            try { pool.Release(key, location, view); }
-            catch
-            {
-                // A recycle handler can throw before the pool accepts the view.
-                if (view)
-                {
-                    view.SetActive(false);
-                    if (Application.isPlaying) UnityEngine.Object.Destroy(view);
-                    else UnityEngine.Object.DestroyImmediate(view);
-                }
-                throw;
-            }
-        }
-
         /// <summary>Primes the same direct-reference pool used by authored cues and spatial views.</summary>
         public void WarmPresentationPrefab(GameObject prefab)
         {
@@ -306,7 +290,7 @@ namespace FRFrame.Gameplay.Unity
                             foreach (var particles in Particles ?? Array.Empty<ParticleSystem>())
                                 if (particles) particles.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
                         }
-                        finally { ReleasePresentationView(Pool, Key, Location, view); }
+                        finally { Pool.Release(Key, Location, view); }
                     }
                 }
             }

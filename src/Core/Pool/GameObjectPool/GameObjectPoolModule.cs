@@ -1,5 +1,8 @@
+using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace FRFrame
 {
@@ -79,7 +82,7 @@ namespace FRFrame
             GetOrCreateBucket(key, location);
             instance = Object.Instantiate(prefab);
             try { InvokeSpawn(instance); return instance; }
-            catch { DestroyPooledObject(instance); throw; }
+            catch (Exception error) { DestroyAfterFailure(instance, error); throw; }
         }
 
         public void Release(ResourceKey key, string location, GameObject instance)
@@ -102,12 +105,19 @@ namespace FRFrame
                 return;
             }
 
-            InvokeRecycle(instance);
-            ApplyReleaseTransform(key, instance.transform);
-            instance.SetActive(false);
-
-            if (bucket.Root != null)
-                instance.transform.SetParent(bucket.Root, false);
+            try
+            {
+                InvokeRecycle(instance);
+                ApplyReleaseTransform(key, instance.transform);
+                instance.SetActive(false);
+                if (bucket.Root != null)
+                    instance.transform.SetParent(bucket.Root, false);
+            }
+            catch (Exception error)
+            {
+                DestroyAfterFailure(instance, error);
+                throw;
+            }
 
             bucket.InactiveStack.Push(instance);
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
@@ -117,18 +127,14 @@ namespace FRFrame
 
         public int Clear(ResourceKey key)
         {
-            if (!_buckets.TryGetValue(key, out var bucket)) return 0;
-            int destroyed = ClearBucketObjects(bucket);
-            if (bucket.Root != null)
-                if(Application.isPlaying)Object.Destroy(bucket.Root.gameObject);else Object.DestroyImmediate(bucket.Root.gameObject);
-            _buckets.Remove(key);
-            _options.Remove(key);
+            List<Exception> failures = null;
+            int destroyed = ClearBucket(key, ref failures);
+            ThrowFailures(failures);
             return destroyed;
         }
 
         public int ClearPackage(string packageName)
         {
-            int destroyed = 0;
             var pendingRemove = new List<ResourceKey>();
             foreach (var pair in _buckets)
             {
@@ -136,19 +142,30 @@ namespace FRFrame
                     pendingRemove.Add(pair.Key);
             }
 
-            for (int i = 0; i < pendingRemove.Count; i++)
-                destroyed += Clear(pendingRemove[i]);
+            return ClearBuckets(pendingRemove, false);
+        }
+
+        public int ClearAll() => ClearBuckets(new List<ResourceKey>(_buckets.Keys), true);
+
+        private int ClearBuckets(List<ResourceKey> keys, bool clearAllOptions)
+        {
+            List<Exception> failures = null;
+            int destroyed = 0;
+            foreach (var key in keys) destroyed += ClearBucket(key, ref failures);
+            if (clearAllOptions && _buckets.Count == 0) _options.Clear();
+            ThrowFailures(failures);
             return destroyed;
         }
 
-        public int ClearAll()
+        private int ClearBucket(ResourceKey key, ref List<Exception> failures)
         {
-            int destroyed = 0;
-            var keys = new List<ResourceKey>(_buckets.Keys);
-            for (int i = 0; i < keys.Count; i++)
-                destroyed += Clear(keys[i]);
-            _buckets.Clear();
-            _options.Clear();
+            if (!_buckets.TryGetValue(key, out var bucket)) return 0;
+            int destroyed = ClearBucketObjects(bucket, ref failures);
+            if (bucket.InactiveStack.Count == 0 && TryDestroyObject(bucket.Root ? bucket.Root.gameObject : null, ref failures))
+            {
+                _buckets.Remove(key);
+                _options.Remove(key);
+            }
             return destroyed;
         }
 
@@ -242,21 +259,28 @@ namespace FRFrame
             return new List<GameObjectPoolPackageSnapshot>(map.Values);
         }
 
-        private int ClearBucketObjects(GameObjectPoolBucket bucket)
+        private int ClearBucketObjects(GameObjectPoolBucket bucket, ref List<Exception> failures)
         {
             int destroyed = 0;
+            List<GameObject> remaining = null;
             while (bucket.InactiveStack.Count > 0)
             {
                 var obj = bucket.InactiveStack.Pop();
-                if (obj != null)
-                {
-                    DestroyPooledObject(obj);
-                    destroyed++;
-                }
-            }
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
-            bucket.InactiveSet.Clear();
+                bucket.InactiveSet.Remove(obj);
 #endif
+                if (!obj) continue;
+                if (DestroyPooledObject(obj, ref failures)) destroyed++;
+                else (remaining ??= new List<GameObject>()).Add(obj);
+            }
+            if (remaining != null)
+                foreach (var obj in remaining)
+                {
+                    bucket.InactiveStack.Push(obj);
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                    bucket.InactiveSet.Add(obj);
+#endif
+                }
             return destroyed;
         }
 
@@ -270,10 +294,57 @@ namespace FRFrame
             if (options.ResetLocalScale) target.localScale = options.DefaultLocalScale;
         }
 
-        private void DestroyPooledObject(GameObject obj)
+        private static void DestroyAfterFailure(GameObject obj, Exception error)
         {
-            InvokeDestroy(obj);
-            if(Application.isPlaying)Object.Destroy(obj);else Object.DestroyImmediate(obj);
+            var failures = new List<Exception> { error };
+            DestroyPooledObject(obj, ref failures);
+            ThrowFailures(failures);
+        }
+
+        private static void DestroyPooledObject(GameObject obj)
+        {
+            List<Exception> failures = null;
+            DestroyPooledObject(obj, ref failures);
+            ThrowFailures(failures);
+        }
+
+        private static bool DestroyPooledObject(GameObject obj, ref List<Exception> failures)
+        {
+            if (!obj) return true;
+            try
+            {
+                foreach (var handler in obj.GetComponentsInChildren<IPoolDestroyHandler>(true))
+                {
+                    try { handler.OnDestroyFromPool(); }
+                    catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
+                }
+            }
+            catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
+            return TryDestroyObject(obj, ref failures);
+        }
+
+        private static bool TryDestroyObject(GameObject obj, ref List<Exception> failures)
+        {
+            if (!obj) return true;
+            try { obj.SetActive(false); }
+            catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
+            try
+            {
+                if (Application.isPlaying) Object.Destroy(obj);
+                else Object.DestroyImmediate(obj);
+                return true;
+            }
+            catch (Exception error)
+            {
+                (failures ??= new List<Exception>()).Add(error);
+                return false;
+            }
+        }
+
+        private static void ThrowFailures(List<Exception> failures)
+        {
+            if (failures?.Count == 1) ExceptionDispatchInfo.Capture(failures[0]).Throw();
+            if (failures != null) throw new AggregateException(failures);
         }
 
         private static void InvokeSpawn(GameObject obj)
@@ -288,10 +359,5 @@ namespace FRFrame
             for (int i = 0; i < handlers.Length; i++) handlers[i].OnRecycleToPool();
         }
 
-        private static void InvokeDestroy(GameObject obj)
-        {
-            var handlers = obj.GetComponentsInChildren<IPoolDestroyHandler>(true);
-            for (int i = 0; i < handlers.Length; i++) handlers[i].OnDestroyFromPool();
-        }
     }
 }

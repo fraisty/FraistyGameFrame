@@ -154,7 +154,7 @@ namespace FRFrame.Gameplay.Unity
 
             internal void Release()
             {
-                if (View != null) ReleasePresentationView(_pool, _key, _name, View.gameObject);
+                if (View != null) _pool.Release(_key, _name, View.gameObject);
             }
         }
     }

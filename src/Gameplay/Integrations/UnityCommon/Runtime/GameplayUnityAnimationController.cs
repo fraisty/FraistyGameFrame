@@ -22,6 +22,7 @@ namespace FRFrame.Gameplay.Unity
         private static readonly HashSet<GameplayUnityAnimationController> Controllers=new HashSet<GameplayUnityAnimationController>();
         private static int ReplacingPhysicalPlayers;
         private bool _disposed;
+        private bool _ownedPoolCleanupPending;
         /// <summary>Observable presentation refusal; does not change combat eligibility or cost.</summary>
         public string LastAnimationRejection {get;private set;}
         public event Action<GameplayContext,string> AnimationRejected;
@@ -160,7 +161,11 @@ namespace FRFrame.Gameplay.Unity
         }
         public void Dispose()
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                if (_ownedPoolCleanupPending) ClearOwnedPool();
+                return;
+            }
             _disposed = true;
             _hitAnchors.Clear();
             Controllers.Remove(this);
@@ -188,8 +193,7 @@ namespace FRFrame.Gameplay.Unity
             foreach (var text in _floating.ToArray()) Attempt(text.Dispose);
             _floating.Clear();
             DisposeEffectPresentation(Attempt);
-            if (_ownedPool != null) Attempt(() => _ownedPool.ClearAll());
-            _ownedPool = null;
+            Attempt(ClearOwnedPool);
             if (_ownedAudio != null) Attempt(_ownedAudio.Destroy);
             _ownedAudio = null;
             AnimationEvent = null;
@@ -200,6 +204,18 @@ namespace FRFrame.Gameplay.Unity
 
             if (failures?.Count == 1) ExceptionDispatchInfo.Capture(failures[0]).Throw();
             if (failures != null) throw new AggregateException(failures);
+        }
+
+        private void ClearOwnedPool()
+        {
+            if (_ownedPool == null) return;
+            _ownedPoolCleanupPending = false;
+            try { _ownedPool.ClearAll(); }
+            finally
+            {
+                _ownedPoolCleanupPending = _ownedPool.GetBucketCount() != 0;
+                if (!_ownedPoolCleanupPending) _ownedPool = null;
+            }
         }
         private sealed class Playback:IDisposable
         {

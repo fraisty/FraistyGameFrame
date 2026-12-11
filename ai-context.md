@@ -12021,8 +12021,11 @@ namespace FRFrame
 
 ## File: Core/Pool/GameObjectPool/GameObjectPoolModule.cs
 ````csharp
+using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace FRFrame
 {
@@ -12102,7 +12105,7 @@ namespace FRFrame
             GetOrCreateBucket(key, location);
             instance = Object.Instantiate(prefab);
             try { InvokeSpawn(instance); return instance; }
-            catch { DestroyPooledObject(instance); throw; }
+            catch (Exception error) { DestroyAfterFailure(instance, error); throw; }
         }
 
         public void Release(ResourceKey key, string location, GameObject instance)
@@ -12125,12 +12128,19 @@ namespace FRFrame
                 return;
             }
 
-            InvokeRecycle(instance);
-            ApplyReleaseTransform(key, instance.transform);
-            instance.SetActive(false);
-
-            if (bucket.Root != null)
-                instance.transform.SetParent(bucket.Root, false);
+            try
+            {
+                InvokeRecycle(instance);
+                ApplyReleaseTransform(key, instance.transform);
+                instance.SetActive(false);
+                if (bucket.Root != null)
+                    instance.transform.SetParent(bucket.Root, false);
+            }
+            catch (Exception error)
+            {
+                DestroyAfterFailure(instance, error);
+                throw;
+            }
 
             bucket.InactiveStack.Push(instance);
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
@@ -12140,18 +12150,14 @@ namespace FRFrame
 
         public int Clear(ResourceKey key)
         {
-            if (!_buckets.TryGetValue(key, out var bucket)) return 0;
-            int destroyed = ClearBucketObjects(bucket);
-            if (bucket.Root != null)
-                if(Application.isPlaying)Object.Destroy(bucket.Root.gameObject);else Object.DestroyImmediate(bucket.Root.gameObject);
-            _buckets.Remove(key);
-            _options.Remove(key);
+            List<Exception> failures = null;
+            int destroyed = ClearBucket(key, ref failures);
+            ThrowFailures(failures);
             return destroyed;
         }
 
         public int ClearPackage(string packageName)
         {
-            int destroyed = 0;
             var pendingRemove = new List<ResourceKey>();
             foreach (var pair in _buckets)
             {
@@ -12159,19 +12165,30 @@ namespace FRFrame
                     pendingRemove.Add(pair.Key);
             }
 
-            for (int i = 0; i < pendingRemove.Count; i++)
-                destroyed += Clear(pendingRemove[i]);
+            return ClearBuckets(pendingRemove, false);
+        }
+
+        public int ClearAll() => ClearBuckets(new List<ResourceKey>(_buckets.Keys), true);
+
+        private int ClearBuckets(List<ResourceKey> keys, bool clearAllOptions)
+        {
+            List<Exception> failures = null;
+            int destroyed = 0;
+            foreach (var key in keys) destroyed += ClearBucket(key, ref failures);
+            if (clearAllOptions && _buckets.Count == 0) _options.Clear();
+            ThrowFailures(failures);
             return destroyed;
         }
 
-        public int ClearAll()
+        private int ClearBucket(ResourceKey key, ref List<Exception> failures)
         {
-            int destroyed = 0;
-            var keys = new List<ResourceKey>(_buckets.Keys);
-            for (int i = 0; i < keys.Count; i++)
-                destroyed += Clear(keys[i]);
-            _buckets.Clear();
-            _options.Clear();
+            if (!_buckets.TryGetValue(key, out var bucket)) return 0;
+            int destroyed = ClearBucketObjects(bucket, ref failures);
+            if (bucket.InactiveStack.Count == 0 && TryDestroyObject(bucket.Root ? bucket.Root.gameObject : null, ref failures))
+            {
+                _buckets.Remove(key);
+                _options.Remove(key);
+            }
             return destroyed;
         }
 
@@ -12265,21 +12282,28 @@ namespace FRFrame
             return new List<GameObjectPoolPackageSnapshot>(map.Values);
         }
 
-        private int ClearBucketObjects(GameObjectPoolBucket bucket)
+        private int ClearBucketObjects(GameObjectPoolBucket bucket, ref List<Exception> failures)
         {
             int destroyed = 0;
+            List<GameObject> remaining = null;
             while (bucket.InactiveStack.Count > 0)
             {
                 var obj = bucket.InactiveStack.Pop();
-                if (obj != null)
-                {
-                    DestroyPooledObject(obj);
-                    destroyed++;
-                }
-            }
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
-            bucket.InactiveSet.Clear();
+                bucket.InactiveSet.Remove(obj);
 #endif
+                if (!obj) continue;
+                if (DestroyPooledObject(obj, ref failures)) destroyed++;
+                else (remaining ??= new List<GameObject>()).Add(obj);
+            }
+            if (remaining != null)
+                foreach (var obj in remaining)
+                {
+                    bucket.InactiveStack.Push(obj);
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                    bucket.InactiveSet.Add(obj);
+#endif
+                }
             return destroyed;
         }
 
@@ -12293,10 +12317,57 @@ namespace FRFrame
             if (options.ResetLocalScale) target.localScale = options.DefaultLocalScale;
         }
 
-        private void DestroyPooledObject(GameObject obj)
+        private static void DestroyAfterFailure(GameObject obj, Exception error)
         {
-            InvokeDestroy(obj);
-            if(Application.isPlaying)Object.Destroy(obj);else Object.DestroyImmediate(obj);
+            var failures = new List<Exception> { error };
+            DestroyPooledObject(obj, ref failures);
+            ThrowFailures(failures);
+        }
+
+        private static void DestroyPooledObject(GameObject obj)
+        {
+            List<Exception> failures = null;
+            DestroyPooledObject(obj, ref failures);
+            ThrowFailures(failures);
+        }
+
+        private static bool DestroyPooledObject(GameObject obj, ref List<Exception> failures)
+        {
+            if (!obj) return true;
+            try
+            {
+                foreach (var handler in obj.GetComponentsInChildren<IPoolDestroyHandler>(true))
+                {
+                    try { handler.OnDestroyFromPool(); }
+                    catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
+                }
+            }
+            catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
+            return TryDestroyObject(obj, ref failures);
+        }
+
+        private static bool TryDestroyObject(GameObject obj, ref List<Exception> failures)
+        {
+            if (!obj) return true;
+            try { obj.SetActive(false); }
+            catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
+            try
+            {
+                if (Application.isPlaying) Object.Destroy(obj);
+                else Object.DestroyImmediate(obj);
+                return true;
+            }
+            catch (Exception error)
+            {
+                (failures ??= new List<Exception>()).Add(error);
+                return false;
+            }
+        }
+
+        private static void ThrowFailures(List<Exception> failures)
+        {
+            if (failures?.Count == 1) ExceptionDispatchInfo.Capture(failures[0]).Throw();
+            if (failures != null) throw new AggregateException(failures);
         }
 
         private static void InvokeSpawn(GameObject obj)
@@ -12311,11 +12382,6 @@ namespace FRFrame
             for (int i = 0; i < handlers.Length; i++) handlers[i].OnRecycleToPool();
         }
 
-        private static void InvokeDestroy(GameObject obj)
-        {
-            var handlers = obj.GetComponentsInChildren<IPoolDestroyHandler>(true);
-            for (int i = 0; i < handlers.Length; i++) handlers[i].OnDestroyFromPool();
-        }
     }
 }
 ````
@@ -85117,6 +85183,7 @@ namespace FRFrame.Gameplay.Unity
 using FRFrame.Gameplay.Authoring.Graph;
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using FRFrame.Gameplay.Authoring;
 using UnityEngine;
 using UnityEngine.Animations;
@@ -85129,7 +85196,7 @@ namespace FRFrame.Gameplay.Unity
     [System.Serializable, UnityEngine.Scripting.Preserve]
     public sealed class GameplayUnityAnimationData:GameplayAnimationData
     {
-        private static readonly HashSet<Animator> OwnedGraphs=new HashSet<Animator>();
+        private static readonly Dictionary<Animator,Player> OwnedGraphs=new Dictionary<Animator,Player>();
         private static readonly Dictionary<Animator,RuntimeAnimatorController> OwnedControllers=new Dictionary<Animator,RuntimeAnimatorController>();
         // Unity includes the Animator's ordinary controller graph in hasBoundPlayables.
         // Reject a custom clip/mixer graph, while allowing the existing controller to resume after disposal.
@@ -85194,7 +85261,7 @@ namespace FRFrame.Gameplay.Unity
                         throw new InvalidOperationException("Authored clip is not part of the subject controller.");
                     controllerName = controller.name;
                 }
-                else if(HasCustomGraph(animator)&&!OwnedGraphs.Contains(animator))throw new InvalidOperationException("Subject already has an external Playables graph.");
+                else if(HasCustomGraph(animator)&&!OwnedGraphs.ContainsKey(animator))throw new InvalidOperationException("Subject already has an external Playables graph.");
                 return new Player(animator,selectedClip,selectedState,layer,backend,loop,restore,blend,controllerName);
             },weighted&&variants.Length>0,writes:subject=>new[]{new GameplayAnimationWriteTarget(subject.GetComponentInChildren<Animator>(true),"Animator",backend==global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip?-1:layer)});
         }
@@ -85276,7 +85343,7 @@ namespace FRFrame.Gameplay.Unity
                             _mixer=AnimationMixerPlayable.Create(_graph,2,true);_graph.Connect(previousController,0,_mixer,0);_graph.Connect(_playable,0,_mixer,1);output.SetSourcePlayable(_mixer);
                         }
                         else output.SetSourcePlayable(_playable);
-                        _graph.Play();OwnedGraphs.Add(_animator);OwnedControllers[_animator]=_controller;
+                        _graph.Play();OwnedGraphs[_animator]=this;OwnedControllers[_animator]=_controller;
                     }
                 }
                 float sample=Loop?seconds%Duration:Math.Min(seconds,Duration);
@@ -85309,35 +85376,69 @@ namespace FRFrame.Gameplay.Unity
                     }
                 }
             }
-            public void Dispose()
+            public void Dispose() => DisposeCore(() => IsInterrupted);
+
+            private void DisposeCore(Func<bool> queryInterruption)
             {
-                if(_disposed)return;_disposed=true;
+                if (_disposed) return;
+                _disposed = true;
+                List<Exception> failures = null;
+                void Attempt(Action release)
+                {
+                    try { release(); }
+                    catch (Exception error) { (failures ??= new List<Exception>()).Add(error); }
+                }
+
                 bool playables = _backend == global::FRFrame.Gameplay.Unity.GameplayUnityAnimationAsset.PlaybackBackend.PlayablesClip;
+                bool ownsGraph = playables && OwnedGraphs.TryGetValue(_animator, out var owner) && ReferenceEquals(owner, this);
                 try
                 {
-                    bool interrupted = IsInterrupted;
-                    try { if (_graph.IsValid()) _graph.Destroy(); }
+                    bool? interrupted = null;
+                    try
+                    {
+                        Attempt(() => interrupted = queryInterruption());
+                        Attempt(() => { if (_graph.IsValid()) _graph.Destroy(); });
+                    }
                     finally
                     {
-                        if (playables) { OwnedGraphs.Remove(_animator); OwnedControllers.Remove(_animator); }
-                    }
-                    if (!_started || _animator == null) return;
-                    if (playables && !interrupted)
-                    {
-                        _animator.runtimeAnimatorController = _controller;
-                        if (_controller != null)
+                        if (ownsGraph)
                         {
-                            foreach (var parameter in _parameters) parameter.Apply(_animator);
-                            for (int i = 0; i < _layerWeights.Length; i++) _animator.SetLayerWeight(i, _layerWeights[i]);
+                            OwnedGraphs.Remove(_animator);
+                            OwnedControllers.Remove(_animator);
                         }
                     }
-                    if (_restore && !interrupted && _previous.fullPathHash != 0 && _animator.runtimeAnimatorController != null)
+                    if (_started && _animator)
                     {
-                        _animator.Play(_previous.fullPathHash, _layer, _previous.normalizedTime);
-                        _animator.Update(0);
+                        bool restore = interrupted == false && (!playables || ownsGraph);
+                        // A failed query still permits restoring the controller this graph detached, if no replacement is bound.
+                        if (interrupted == null && ownsGraph) Attempt(() => restore = _animator.runtimeAnimatorController == null);
+                        if (playables && restore)
+                        {
+                            Attempt(() => _animator.runtimeAnimatorController = _controller);
+                            if (_controller != null)
+                                Attempt(() =>
+                                {
+                                    foreach (var parameter in _parameters) parameter.Apply(_animator);
+                                    for (int i = 0; i < _layerWeights.Length; i++) _animator.SetLayerWeight(i, _layerWeights[i]);
+                                });
+                        }
+                        if (_restore && restore && _previous.fullPathHash != 0)
+                            Attempt(() =>
+                            {
+                                if (_animator.runtimeAnimatorController == null) return;
+                                _animator.Play(_previous.fullPathHash, _layer, _previous.normalizedTime);
+                                _animator.Update(0);
+                            });
                     }
                 }
-                finally { _samplingLease?.Dispose(); _samplingLease = null; }
+                finally
+                {
+                    var lease = _samplingLease;
+                    _samplingLease = null;
+                    if (lease != null) Attempt(lease.Dispose);
+                }
+                if (failures?.Count == 1) ExceptionDispatchInfo.Capture(failures[0]).Throw();
+                if (failures != null) throw new AggregateException(failures);
             }
             private readonly struct ParameterValue
             {
@@ -86535,6 +86636,7 @@ namespace FRFrame.Gameplay.Unity
         private static readonly HashSet<GameplayUnityAnimationController> Controllers=new HashSet<GameplayUnityAnimationController>();
         private static int ReplacingPhysicalPlayers;
         private bool _disposed;
+        private bool _ownedPoolCleanupPending;
         /// <summary>Observable presentation refusal; does not change combat eligibility or cost.</summary>
         public string LastAnimationRejection {get;private set;}
         public event Action<GameplayContext,string> AnimationRejected;
@@ -86673,7 +86775,11 @@ namespace FRFrame.Gameplay.Unity
         }
         public void Dispose()
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                if (_ownedPoolCleanupPending) ClearOwnedPool();
+                return;
+            }
             _disposed = true;
             _hitAnchors.Clear();
             Controllers.Remove(this);
@@ -86701,8 +86807,7 @@ namespace FRFrame.Gameplay.Unity
             foreach (var text in _floating.ToArray()) Attempt(text.Dispose);
             _floating.Clear();
             DisposeEffectPresentation(Attempt);
-            if (_ownedPool != null) Attempt(() => _ownedPool.ClearAll());
-            _ownedPool = null;
+            Attempt(ClearOwnedPool);
             if (_ownedAudio != null) Attempt(_ownedAudio.Destroy);
             _ownedAudio = null;
             AnimationEvent = null;
@@ -86713,6 +86818,18 @@ namespace FRFrame.Gameplay.Unity
 
             if (failures?.Count == 1) ExceptionDispatchInfo.Capture(failures[0]).Throw();
             if (failures != null) throw new AggregateException(failures);
+        }
+
+        private void ClearOwnedPool()
+        {
+            if (_ownedPool == null) return;
+            _ownedPoolCleanupPending = false;
+            try { _ownedPool.ClearAll(); }
+            finally
+            {
+                _ownedPoolCleanupPending = _ownedPool.GetBucketCount() != 0;
+                if (!_ownedPoolCleanupPending) _ownedPool = null;
+            }
         }
         private sealed class Playback:IDisposable
         {
@@ -86814,22 +86931,6 @@ namespace FRFrame.Gameplay.Unity
         private bool IsCueMirrored => ResolveCueMirror?.Invoke() ?? Subject.transform.localScale.x < 0;
         public int ActiveCueCount=>_cues.Count;
         internal GameObjectPoolModule SpatialViewPool=>CuePool??(_ownedPool??(_ownedPool=new GameObjectPoolModule()));
-
-        private static void ReleasePresentationView(GameObjectPoolModule pool, ResourceKey key, string location, GameObject view)
-        {
-            try { pool.Release(key, location, view); }
-            catch
-            {
-                // A recycle handler can throw before the pool accepts the view.
-                if (view)
-                {
-                    view.SetActive(false);
-                    if (Application.isPlaying) UnityEngine.Object.Destroy(view);
-                    else UnityEngine.Object.DestroyImmediate(view);
-                }
-                throw;
-            }
-        }
 
         /// <summary>Primes the same direct-reference pool used by authored cues and spatial views.</summary>
         public void WarmPresentationPrefab(GameObject prefab)
@@ -87095,7 +87196,7 @@ namespace FRFrame.Gameplay.Unity
                             foreach (var particles in Particles ?? Array.Empty<ParticleSystem>())
                                 if (particles) particles.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
                         }
-                        finally { ReleasePresentationView(Pool, Key, Location, view); }
+                        finally { Pool.Release(Key, Location, view); }
                     }
                 }
             }
@@ -87262,7 +87363,7 @@ namespace FRFrame.Gameplay.Unity
 
             internal void Release()
             {
-                if (View != null) ReleasePresentationView(_pool, _key, _name, View.gameObject);
+                if (View != null) _pool.Release(_key, _name, View.gameObject);
             }
         }
     }
@@ -87404,7 +87505,7 @@ namespace FRFrame.Gameplay.Unity
                 if(_age>=_definition.Duration)Dispose();
             }
             public void Dispose()
-            {if(_disposed)return;_disposed=true;_owner._floating.Remove(this);if(_view!=null)ReleasePresentationView(_pool,_key,_definition.Prefab.name,_view);}
+            {if(_disposed)return;_disposed=true;_owner._floating.Remove(this);if(_view!=null)_pool.Release(_key,_definition.Prefab.name,_view);}
         }
     }
 }
@@ -126555,6 +126656,61 @@ namespace FRFrame.Gameplay.Tests.UnityIntegration
             }
             finally{player?.Dispose();UnityEngine.Object.DestroyImmediate(subject);}
         }
+
+        [Test]
+        public void PlayablesDisposalReleasesGraphOwnershipAndSamplingAfterQueryFailure()
+        {
+            var source = UnityEditor.AssetDatabase.LoadAssetAtPath<GameplayUnityAnimationAsset>(
+                "Assets/GameRes/GameplayValidation/FRFrameSkillLab/ValidationAssets/FRFrameSkillLab/AnimationPlayables.asset");
+            var subject = source.CreatePreviewSubject();
+            try
+            {
+                var animator = subject.GetComponentInChildren<Animator>();
+                var controller = animator.runtimeAnimatorController;
+                var context = new GameplayContext(new GameplaySourceId(1), new GameplayTargetData(default));
+                var definition = source.Build(new GameplayAuthoringBuildContext());
+                const System.Reflection.BindingFlags fields = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+                var graphs = (System.Collections.IDictionary)typeof(GameplayUnityAnimationData).GetField("OwnedGraphs", fields).GetValue(null);
+                var controllers = (System.Collections.IDictionary)typeof(GameplayUnityAnimationData).GetField("OwnedControllers", fields).GetValue(null);
+                var leases = (System.Collections.IDictionary)typeof(GameplayAnimationSubjectLease).GetField("States", fields).GetValue(null);
+                var baseline = (graphs.Count, controllers.Count, leases.Count);
+                using var player = definition.Create(subject, context);
+                player.Seek(.25f);
+                definition.Create(subject, context).Dispose();
+                Assert.That(graphs[animator], Is.SameAs(player), "An unsampled playback must leave the active graph registered.");
+                Assert.That(controllers[animator], Is.SameAs(controller));
+
+                const System.Reflection.BindingFlags instance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                var leaseState = leases[animator];
+                var restoreField = leaseState.GetType().GetField("Restore", instance);
+                var originalRestore = (Action)restoreField.GetValue(leaseState);
+                restoreField.SetValue(leaseState, new Action(() =>
+                {
+                    originalRestore();
+                    throw new InvalidOperationException("injected lease restore failure");
+                }));
+                var dispose = player.GetType().GetMethod("DisposeCore", instance);
+                var queryFailure = new InvalidOperationException("injected interruption query failure");
+                Func<bool> query = () => throw queryFailure;
+                var error = Assert.Throws<System.Reflection.TargetInvocationException>(() => dispose.Invoke(player, new object[] { query }));
+                var failures = (AggregateException)error.InnerException;
+                Assert.That(failures.InnerExceptions[0], Is.SameAs(queryFailure));
+                Assert.That(failures.InnerExceptions[1].Message, Is.EqualTo("injected lease restore failure"));
+                Assert.That((graphs.Count, controllers.Count, leases.Count), Is.EqualTo(baseline));
+                Assert.That(animator.runtimeAnimatorController, Is.SameAs(controller));
+                Assert.DoesNotThrow(player.Dispose);
+
+                using (var replacement = definition.Create(subject, context))
+                {
+                    replacement.Seek(.5f);
+                    Assert.That(graphs[animator], Is.SameAs(replacement));
+                    Assert.That(subject.transform.localScale.x, Is.GreaterThan(1.1f));
+                }
+                Assert.That((graphs.Count, controllers.Count, leases.Count), Is.EqualTo(baseline));
+            }
+            finally { UnityEngine.Object.DestroyImmediate(subject); }
+        }
+
         /// <summary>Guards priority rejection before allocation, replay cleanup, absolute loop event
         /// time and exactly-once cancellation. Visual clip correctness is verified in the permanent Lab.</summary>
         [Test]
