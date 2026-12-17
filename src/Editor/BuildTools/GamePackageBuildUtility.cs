@@ -216,14 +216,17 @@ namespace FRFrame.Editor
                 throw new InvalidOperationException($"游戏运行时配置缺少图标：{profile.gameId}");
             }
 
-            if (config.backgroundVideo == null)
-            {
-                throw new InvalidOperationException($"游戏运行时配置缺少背景视频：{profile.gameId}");
-            }
-
             ValidateAssetInPackage(config, config.uiConfigGroup, profile, "UI 配置组");
             ValidateAssetInPackage(config, config.icon, profile, "图标");
-            ValidateAssetInPackage(config, config.backgroundVideo, profile, "背景视频");
+            if (config.backgroundVideo != null)
+                ValidateAssetInPackage(config, config.backgroundVideo, profile, "背景视频");
+            foreach (var animation in new[] { config.spine, config.live2D })
+            {
+                if (animation?.prefab != null)
+                    ValidateAssetInPackage(config, animation.prefab, profile, "启动动画");
+                if (animation?.background != null)
+                    ValidateAssetInPackage(config, animation.background, profile, "启动背景图");
+            }
         }
 
         private static void ValidateAssetInPackage(GamePackageConfig config, UnityEngine.Object asset, GameBuildProfile profile, string label)
